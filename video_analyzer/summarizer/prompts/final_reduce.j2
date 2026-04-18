@@ -1,0 +1,14 @@
+You are writing the final summary of a video.
+
+Goal: {{ goal }}
+Video: {{ title }} ({{ "%.0f"|format(duration / 60) }} minutes)
+
+Using the chapter summaries below, write a complete, well-structured summary that fulfills the goal.
+Include a brief introduction, cover all key topics, and end with key takeaways.
+
+---
+{% for chapter in chapters %}
+## {{ chapter.title or "Chapter " + loop.index|string }}
+{{ chapter.summary }}
+
+{% endfor %}

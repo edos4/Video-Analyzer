@@ -1,0 +1,13 @@
+Synthesize the following extracted notes from a chapter of a video into a coherent section.
+
+Goal: {{ goal }}
+Chapter: {{ chapter_title or "Untitled" }} ({{ "%.1f"|format(start_time) }}s – {{ "%.1f"|format(end_time) }}s)
+
+Preserve all specific facts, numbers, names, and definitions. Group related points. Write in clear prose with bullet lists where appropriate.
+
+---
+{% for extraction in extractions %}
+{{ extraction }}
+
+---
+{% endfor %}

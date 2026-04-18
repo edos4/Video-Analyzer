@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ metadata.title }}</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --border: #2a2d3e;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #6366f1;
+    --accent-dim: #3730a3;
+    --green: #22c55e;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .container { max-width: 960px; margin: 0 auto; padding: 2rem 1.5rem; }
+
+  /* Header */
+  .header { border-bottom: 1px solid var(--border); padding-bottom: 1.5rem; margin-bottom: 2rem; }
+  .header h1 { font-size: 1.8rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 1.5rem; color: var(--muted); font-size: 0.875rem; margin-top: 0.5rem; }
+  .meta-row span strong { color: var(--text); }
+
+  /* Summary box */
+  .summary-box { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 1.25rem 1.5rem; margin-bottom: 2rem; }
+  .summary-box h2 { font-size: 1.1rem; color: var(--accent); margin-bottom: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.8rem; }
+  .summary-box p { white-space: pre-wrap; }
+
+  /* TOC */
+  .toc { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 1.25rem 1.5rem; margin-bottom: 2.5rem; }
+  .toc h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 0.75rem; }
+  .toc ol { padding-left: 1.25rem; }
+  .toc li { margin-bottom: 0.3rem; }
+  .toc .ts { color: var(--muted); font-size: 0.8rem; font-family: monospace; margin-right: 0.5rem; }
+
+  /* Chapter */
+  .chapter { margin-bottom: 3rem; }
+  .chapter-header { display: flex; align-items: baseline; gap: 1rem; border-bottom: 1px solid var(--border); padding-bottom: 0.5rem; margin-bottom: 1rem; }
+  .chapter-header h2 { font-size: 1.3rem; font-weight: 600; }
+  .chapter-timerange { color: var(--muted); font-size: 0.8rem; font-family: monospace; white-space: nowrap; }
+  .chapter-summary { color: var(--text); margin-bottom: 1.25rem; white-space: pre-wrap; }
+
+  /* Frames grid */
+  .frames-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1rem; }
+  .frame-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .frame-card img { width: 100%; display: block; max-height: 200px; object-fit: contain; background: #000; }
+  .frame-body { padding: 0.75rem; }
+  .frame-ts { font-family: monospace; font-size: 0.75rem; color: var(--accent); margin-bottom: 0.4rem; }
+  .frame-desc { font-size: 0.8rem; color: var(--muted); margin-bottom: 0.4rem; font-style: italic; }
+  .frame-transcript details summary { font-size: 0.75rem; color: var(--muted); cursor: pointer; list-style: none; }
+  .frame-transcript details summary::before { content: "▶ transcript"; }
+  .frame-transcript details[open] summary::before { content: "▼ transcript"; }
+  .frame-transcript p { font-size: 0.78rem; color: var(--text); margin-top: 0.4rem; line-height: 1.5; }
+
+  /* Warnings */
+  .warnings { background: #2d1f07; border: 1px solid var(--warn); border-radius: 8px; padding: 1rem 1.25rem; margin-top: 2rem; }
+  .warnings h2 { color: var(--warn); font-size: 0.875rem; margin-bottom: 0.5rem; }
+  .warnings ul { padding-left: 1.25rem; font-size: 0.85rem; color: #fcd34d; }
+
+  /* Footer */
+  .footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header class="header">
+    <h1>{{ metadata.title }}</h1>
+    <div class="meta-row">
+      <span><strong>Duration:</strong> {{ duration_fmt(metadata.duration) }}</span>
+      {% if metadata.uploader %}<span><strong>Uploader:</strong> {{ metadata.uploader }}</span>{% endif %}
+      {% if metadata.upload_date %}<span><strong>Date:</strong> {{ metadata.upload_date }}</span>{% endif %}
+      {% if metadata.source_url %}<span><strong>Source:</strong> <a href="{{ metadata.source_url }}" target="_blank">{{ metadata.source_url }}</a></span>{% endif %}
+    </div>
+  </header>
+
+  <div class="summary-box">
+    <h2>Summary</h2>
+    <p>{{ final_summary }}</p>
+  </div>
+
+  <nav class="toc">
+    <h2>Contents</h2>
+    <ol>
+      {% for cs in chapter_summaries %}
+      <li>
+        <a href="#chapter-{{ loop.index }}">
+          <span class="ts">{{ duration_fmt(cs.start_time) }}</span>
+          {{ cs.title or "Chapter " ~ loop.index }}
+        </a>
+      </li>
+      {% endfor %}
+    </ol>
+  </nav>
+
+  {% for chapter, cs in chapters_with_summaries %}
+  <section class="chapter" id="chapter-{{ loop.index }}">
+    <div class="chapter-header">
+      <h2>{{ chapter.title or cs.title or "Chapter " ~ loop.index }}</h2>
+      <span class="chapter-timerange">{{ duration_fmt(chapter.start_time) }} – {{ duration_fmt(chapter.end_time) }}</span>
+    </div>
+    {% if cs %}
+    <div class="chapter-summary">{{ cs.summary }}</div>
+    {% endif %}
+
+    <div class="frames-grid">
+      {% for af in chapter.frames %}
+      <div class="frame-card">
+        {% if images == "inline" %}
+        <img src="data:image/jpeg;base64,{{ af.frame.image | to_b64 }}" alt="{{ duration_fmt(af.frame.timestamp) }}" loading="lazy">
+        {% else %}
+        <img src="{{ af.frame | frame_path(loop_outer_index, loop.index) }}" alt="{{ duration_fmt(af.frame.timestamp) }}" loading="lazy">
+        {% endif %}
+        <div class="frame-body">
+          <div class="frame-ts">{{ duration_fmt(af.frame.timestamp) }}</div>
+          {% if af.frame.description %}
+          <div class="frame-desc">{{ af.frame.description }}</div>
+          {% endif %}
+          {% if af.segments %}
+          <div class="frame-transcript">
+            <details>
+              <summary></summary>
+              <p>{{ af.segments | map(attribute='text') | join(' ') }}</p>
+            </details>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+
+  {% if warnings %}
+  <div class="warnings">
+    <h2>Warnings</h2>
+    <ul>{% for w in warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  <footer class="footer">Generated by video-analyzer</footer>
+</div>
+</body>
+</html>

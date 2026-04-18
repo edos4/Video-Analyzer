@@ -1,0 +1,15 @@
+You are analyzing a segment of a video. Your job is maximum extraction — do not summarize or omit anything.
+
+Goal: {{ goal }}
+
+Extract EVERY concept, fact, diagram description, code snippet, number, name, definition, and argument from the material below.
+Be exhaustive. Use bullet points. Preserve technical terminology exactly.
+
+---
+{% for frame in frames %}
+[{{ "%.1f"|format(frame.frame.timestamp) }}s]
+{% if not use_vision and frame.frame.description %} Visual: {{ frame.frame.description }}{% endif %}
+{% if frame.segments %}Transcript: {{ frame.segments | map(attribute='text') | join(' ') }}{% endif %}
+
+{% endfor %}
+---
