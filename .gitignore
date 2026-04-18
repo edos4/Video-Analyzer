@@ -218,5 +218,5 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Outputs
-output/
+output/*
 !output/.gitkeep
