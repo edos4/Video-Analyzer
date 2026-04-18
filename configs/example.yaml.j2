@@ -1,0 +1,58 @@
+frames:
+  extractor: "pixel_diff"
+  pixel_diff_threshold: 0.05      # ~5% pixel change triggers a keyframe
+  min_interval_secs: 5.0          # guarantee at least 1 frame per 5s; pHash dedup handles the rest
+  every_n_frames: 30
+  processing_resolution: null
+  dedup:
+    phash: true
+    phash_threshold: 5
+    embedding_similarity: false
+    embedding_min_frames: 50
+    similarity_threshold: 0.95
+
+transcript:
+  providers: ["whisper", "youtube_captions"]
+  whisper_model: "base"
+
+vlm:
+  enabled: true
+  backend: "openai_compat"
+  model: "qwen2.5-vl:7b"
+  base_url: "http://localhost:11434/v1"
+  concurrency: 4
+
+embeddings:
+  image_encoder: "siglip2"
+  text_encoder: "bge-m3"
+
+retrieval:
+  context_window: 2
+
+storage:
+  enabled: true
+  backend: "lancedb"
+
+summarizer:
+  backend: "anthropic"
+  model: "claude-sonnet-4-6"
+  base_url: null
+  chunk_size: 10
+  max_context_fraction: 0.8
+  vision_mode: "auto"   # auto | text | vision
+
+chapters:
+  enabled: true
+  breakpoint_threshold: 0.85
+  min_chapter_duration: 30
+
+goal: "comprehensive summary"
+
+output:
+  format: "markdown"
+  path: "./output"
+  images: "files"
+
+pipeline:
+  batch_size: 100
+  cache_dir: ".cache"
