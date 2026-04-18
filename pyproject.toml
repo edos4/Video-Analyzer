@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "video-analyzer"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # Core — sufficient for the 'simple' profile (transcript + AI summary).
+    # No torch required: faster-whisper uses ctranslate2, not PyTorch.
+    "opencv-python-headless",
+    "yt-dlp",
+    "imagehash",
+    "faster-whisper",
+    "youtube-transcript-api",
+    "anthropic",
+    "openai",
+    "typer[all]",
+    "pydantic",
+    "pyyaml",
+    "jinja2",
+    "pillow",
+    "numpy",
+    "tqdm",
+    "tiktoken",
+    "tenacity",
+    "static-ffmpeg",
+]
+
+[project.optional-dependencies]
+standard = [
+    # Adds: VLM frame descriptions + content-based chapter detection.
+    "torch",
+    "transformers",
+    "accelerate",
+    "scenedetect[opencv]",
+]
+full = [
+    # Adds everything in [standard] + image/text embeddings + semantic search.
+    "torch",
+    "transformers",
+    "accelerate",
+    "scenedetect[opencv]",
+    "FlagEmbedding",
+    "sentence-transformers",
+    "lancedb",
+    "pyarrow",
+]
+cuda = [
+    # GPU libraries for faster-whisper (ctranslate2 needs these on LD_LIBRARY_PATH).
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[project.scripts]
+video-analyzer = "video_analyzer.cli:app"
