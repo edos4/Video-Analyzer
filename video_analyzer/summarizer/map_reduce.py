@@ -69,7 +69,8 @@ def _map_chunk(
 
     if use_vision:
         images = [af.frame.decoded_image for af in frames]
-        return llm.complete_with_images(prompt, images)
+        labels = [f"Frame at {af.frame.timestamp:.1f}s" for af in frames]
+        return llm.complete_with_images(prompt, images, labels=labels)
 
     return llm.complete(prompt)
 

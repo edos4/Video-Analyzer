@@ -113,6 +113,28 @@ def test_complete_with_images_writes_frames_and_references_them():
     assert "Describe the frames." in captured["prompt"]
 
 
+def test_complete_with_images_includes_labels():
+    """Regression (Q2): each frame line carries its timestamp label so the model
+    can associate each image with the right transcript line."""
+    llm = CommandCodeLLM(command="/usr/bin/commandcode")
+    images = [np.zeros((8, 8, 3), dtype=np.uint8), np.zeros((8, 8, 3), dtype=np.uint8)]
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["prompt"] = kwargs["input"]
+        return _fake_proc("desc")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        llm.complete_with_images(
+            "Describe.", images,
+            labels=["Frame at 12.0s", "Frame at 24.0s"],
+        )
+
+    assert "Frame at 12.0s: frame_0000.jpg" in captured["prompt"]
+    assert "Frame at 24.0s: frame_0001.jpg" in captured["prompt"]
+
+
 def test_build_llm_registers_command_code_backend():
     from video_analyzer.config import Config
     from video_analyzer.summarizer.base import build_llm

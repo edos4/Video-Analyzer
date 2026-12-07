@@ -14,8 +14,18 @@ class LLM(ABC):
     def complete(self, prompt: str) -> str:
         """Send a text prompt and return the completion."""
 
-    def complete_with_images(self, prompt: str, images: list[np.ndarray]) -> str:
-        """Send a prompt with images. Only valid when supports_vision=True."""
+    def complete_with_images(
+        self,
+        prompt: str,
+        images: list[np.ndarray],
+        labels: list[str] | None = None,
+    ) -> str:
+        """Send a prompt with images. Only valid when supports_vision=True.
+
+        `labels`, when provided, gives one label per image (e.g. "Frame at 12.0s")
+        to place immediately before that image so the model can associate each
+        image with its timestamp / transcript line.
+        """
         raise NotImplementedError(f"{type(self).__name__} does not support vision")
 
 

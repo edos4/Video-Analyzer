@@ -41,10 +41,17 @@ class AnthropicLLM(LLM):
         return msg.content[0].text.strip()
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
-    def complete_with_images(self, prompt: str, images: list[np.ndarray]) -> str:
+    def complete_with_images(
+        self,
+        prompt: str,
+        images: list[np.ndarray],
+        labels: list[str] | None = None,
+    ) -> str:
         client = self._get_client()
         content: list[dict] = []
-        for image in images:
+        for i, image in enumerate(images):
+            if labels and i < len(labels) and labels[i]:
+                content.append({"type": "text", "text": labels[i]})
             content.append({
                 "type": "image",
                 "source": {

@@ -43,12 +43,18 @@ class OpenAICompatLLM(LLM):
         return resp.choices[0].message.content.strip()
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
-    def complete_with_images(self, prompt: str, images: list[np.ndarray]) -> str:
+    def complete_with_images(
+        self,
+        prompt: str,
+        images: list[np.ndarray],
+        labels: list[str] | None = None,
+    ) -> str:
         client = self._get_client()
-        content: list[dict] = [
-            {"type": "image_url", "image_url": {"url": self._image_to_data_url(img)}}
-            for img in images
-        ]
+        content: list[dict] = []
+        for i, img in enumerate(images):
+            if labels and i < len(labels) and labels[i]:
+                content.append({"type": "text", "text": labels[i]})
+            content.append({"type": "image_url", "image_url": {"url": self._image_to_data_url(img)}})
         content.append({"type": "text", "text": prompt})
         resp = client.chat.completions.create(
             model=self.model,

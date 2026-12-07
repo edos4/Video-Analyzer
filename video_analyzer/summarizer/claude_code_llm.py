@@ -35,13 +35,22 @@ class ClaudeCodeLLM(LLM):
         )
         return result.stdout.strip()
 
-    def complete_with_images(self, prompt: str, images: list[np.ndarray]) -> str:
+    def complete_with_images(
+        self,
+        prompt: str,
+        images: list[np.ndarray],
+        labels: list[str] | None = None,
+    ) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             cmd = self._base_cmd()
             for i, image in enumerate(images):
                 path = Path(tmp) / f"frame_{i:04d}.jpg"
                 Image.fromarray(image).save(path, format="JPEG", quality=85)
-                cmd += ["--input-file", str(path)]
+                label = labels[i] if labels and i < len(labels) and labels[i] else ""
+                if label:
+                    cmd += ["--input-file", f"{label}: {path}"]
+                else:
+                    cmd += ["--input-file", str(path)]
             cmd.append(prompt)
             result = subprocess.run(
                 cmd, capture_output=True, text=True, check=True,

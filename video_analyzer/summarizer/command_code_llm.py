@@ -81,7 +81,12 @@ class CommandCodeLLM(LLM):
         with tempfile.TemporaryDirectory() as tmp:
             return self._invoke(prompt, tmp)
 
-    def complete_with_images(self, prompt: str, images: list[np.ndarray]) -> str:
+    def complete_with_images(
+        self,
+        prompt: str,
+        images: list[np.ndarray],
+        labels: list[str] | None = None,
+    ) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             names: list[str] = []
             for i, image in enumerate(images):
@@ -89,6 +94,10 @@ class CommandCodeLLM(LLM):
                 Image.fromarray(image).save(Path(tmp) / name, format="JPEG", quality=85)
                 names.append(name)
 
-            listing = "\n".join(f"- {name}" for name in names)
+            lines = []
+            for i, name in enumerate(names):
+                label = labels[i] if labels and i < len(labels) and labels[i] else ""
+                lines.append(f"- {label + ': ' if label else ''}{name}")
+            listing = "\n".join(lines)
             full_prompt = f"{_VISION_PREAMBLE}{listing}\n\n{prompt}"
             return self._invoke(full_prompt, tmp)
