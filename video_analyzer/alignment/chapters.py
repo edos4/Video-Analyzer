@@ -1,4 +1,4 @@
-"""Chapter detection via sequential embedding breakpoints or native yt-dlp chapters."""
+"""Chapter detection from native markers or embedding/lexical cohesion breakpoints."""
 
 from __future__ import annotations
 
@@ -11,7 +11,15 @@ def build_chapters(
     breakpoint_threshold: float = 0.85,
     min_chapter_duration: float = 30.0,
 ) -> list[Chapter]:
-    """Return chapters from native markers if available, otherwise detect breakpoints."""
+    """Return chapters from native markers if available, otherwise detect boundaries.
+
+    Detection uses a windowed (TextTiling-style) cohesion score so it catches
+    topic shifts in speech, not just hard visual cuts. In priority order it uses
+    text embeddings (BGE-M3, full profile), then image embeddings, then a
+    lexical term-overlap score over the transcript. The lexical path means the
+    `standard` profile — which has no embeddings — still gets real chapters
+    instead of one giant chapter.
+    """
     if metadata.native_chapters:
         return _from_native_chapters(frames, metadata.native_chapters, metadata.duration)
     return _detect_breakpoints(frames, breakpoint_threshold, min_chapter_duration, metadata.duration)
@@ -56,46 +64,48 @@ def _from_native_chapters(
     return [c for c in chapters if c.frames]
 
 
+# --------------------------------------------------------------------------- #
+# Cohesion-based breakpoint detection
+# --------------------------------------------------------------------------- #
+
 def _detect_breakpoints(
     frames: list[AlignedFrame],
     threshold: float,
     min_duration: float,
     video_duration: float,
 ) -> list[Chapter]:
-    """Sequential cosine similarity breakpoint detection on image embeddings."""
+    """TextTiling-style boundary detection on the best available signal.
+
+    `threshold` is interpreted as the number of standard deviations above the
+    mean boundary depth at which a gap counts as a chapter boundary.
+    """
     import numpy as np
 
     if not frames:
         return []
 
-    # Check if image embeddings are available
-    has_embeddings = any(af.image_embedding is not None for af in frames)
-    if not has_embeddings:
-        # No embeddings — treat the whole video as one chapter
-        return [Chapter(
-            frames=frames,
-            start_time=frames[0].frame.timestamp,
-            end_time=video_duration,
-        )]
+    vectors, _source = _feature_vectors(frames)
+    if vectors is None:
+        return [_single_chapter(frames, video_duration)]
 
-    # Collect embeddings; frames without embeddings inherit from nearest
-    embeddings = _fill_missing_embeddings([af.image_embedding for af in frames])
+    sims = _windowed_similarity(vectors)
+    if sims.size == 0:
+        return [_single_chapter(frames, video_duration)]
 
-    from video_analyzer.utils import normalize_embeddings
-    embeddings = normalize_embeddings(embeddings)
+    depths = _depth_scores(sims)
+    if depths.size == 0 or float(depths.max()) <= 0.0:
+        return [_single_chapter(frames, video_duration)]
 
-    # Compute consecutive cosine similarities
-    sims = np.sum(embeddings[:-1] * embeddings[1:], axis=1)
+    cut = float(depths.mean()) + max(0.5, threshold) * float(depths.std())
 
-    # Find breakpoints: similarity drops below threshold
     breakpoints = [0]
-    for i, sim in enumerate(sims):
-        if sim < threshold:
-            candidate_start = frames[i + 1].frame.timestamp
-            # Enforce min_chapter_duration
-            last_bp_time = frames[breakpoints[-1]].frame.timestamp
-            if candidate_start - last_bp_time >= min_duration:
-                breakpoints.append(i + 1)
+    for i, depth in enumerate(depths):
+        if depth < cut:
+            continue
+        candidate_start = frames[i + 1].frame.timestamp
+        last_bp_time = frames[breakpoints[-1]].frame.timestamp
+        if candidate_start - last_bp_time >= min_duration:
+            breakpoints.append(i + 1)
 
     breakpoints.append(len(frames))  # sentinel
 
@@ -109,6 +119,127 @@ def _detect_breakpoints(
         chapters.append(Chapter(frames=ch_frames, start_time=start_time, end_time=end_time))
 
     return chapters
+
+
+def _single_chapter(frames: list[AlignedFrame], video_duration: float) -> Chapter:
+    return Chapter(
+        frames=frames,
+        start_time=frames[0].frame.timestamp,
+        end_time=video_duration,
+    )
+
+
+def _depth_scores(sims: "np.ndarray") -> "np.ndarray":
+    """Depth score per gap: how far a similarity valley drops below the
+    surrounding peaks (TextTiling). Scale-invariant across encoders, so it
+    works the same for text embeddings, image embeddings, and lexical vectors.
+    """
+    import numpy as np
+
+    n = len(sims)
+    depths = np.zeros(n, dtype=np.float32)
+    for i in range(n):
+        # Left peak: climb back over each rising step until the peak falls off.
+        left_peak = sims[i]
+        j = i - 1
+        while j >= 0 and sims[j] >= left_peak:
+            left_peak = sims[j]
+            j -= 1
+        # Right peak: climb forward over each rising step until the peak falls off.
+        right_peak = sims[i]
+        k = i + 1
+        while k < n and sims[k] >= right_peak:
+            right_peak = sims[k]
+            k += 1
+        depths[i] = max(0.0, (left_peak - sims[i]) + (right_peak - sims[i]))
+    return depths
+
+
+def _feature_vectors(frames: list[AlignedFrame]) -> tuple["np.ndarray | None", str]:
+    """Pick the best available per-frame signal and return (vectors, source)."""
+    text_embs = [af.text_embedding for af in frames]
+    if any(e is not None for e in text_embs):
+        from video_analyzer.utils import normalize_embeddings
+        return normalize_embeddings(_fill_missing_embeddings(text_embs)), "text"
+
+    image_embs = [af.image_embedding for af in frames]
+    if any(e is not None for e in image_embs):
+        from video_analyzer.utils import normalize_embeddings
+        return normalize_embeddings(_fill_missing_embeddings(image_embs)), "image"
+
+    texts = [" ".join(s.text for s in af.segments) for af in frames]
+    if any(t.strip() for t in texts):
+        return _lexical_vectors(texts), "lexical"
+
+    return None, "none"
+
+
+def _windowed_similarity(vectors: "np.ndarray") -> "np.ndarray":
+    """Cosine similarity between the mean of left and right windows at each gap.
+
+    Comparing windows (not single consecutive frames) smooths noise and makes
+    the score sensitive to sustained topic changes rather than single frames.
+    """
+    import numpy as np
+
+    n = len(vectors)
+    if n < 2:
+        return np.array([], dtype=np.float32)
+
+    window = max(1, min(10, n // 10))
+    sims = np.empty(n - 1, dtype=np.float32)
+    for i in range(n - 1):
+        left = vectors[max(0, i - window + 1):i + 1].mean(axis=0)
+        right = vectors[i + 1:min(n, i + 1 + window)].mean(axis=0)
+        sims[i] = _cosine(left, right)
+    return sims
+
+
+def _cosine(a: "np.ndarray", b: "np.ndarray") -> float:
+    import numpy as np
+
+    na = np.linalg.norm(a)
+    nb = np.linalg.norm(b)
+    if na == 0 or nb == 0:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
+
+
+def _adaptive_cut(sims: "np.ndarray", threshold: float) -> float:
+    """Cut below the distribution's deep valleys, capped by the config threshold."""
+    mu = float(sims.mean())
+    sd = float(sims.std())
+    return min(threshold, mu - 0.5 * sd)
+
+
+def _lexical_vectors(texts: list[str]) -> "np.ndarray":
+    """TF-IDF bag-of-words vectors per frame — no model needed (standard profile)."""
+    import math
+    import re
+
+    import numpy as np
+
+    tokenized = [re.findall(r"[a-z0-9']+", t.lower()) for t in texts]
+    df: dict[str, int] = {}
+    for toks in tokenized:
+        for w in set(toks):
+            df[w] = df.get(w, 0) + 1
+
+    if not df:
+        return np.zeros((len(texts), 1), dtype=np.float32)
+
+    vocab = {w: i for i, w in enumerate(df)}
+    n = len(texts)
+    idf = {w: math.log((1 + n) / (1 + d)) + 1.0 for w, d in df.items()}
+
+    mat = np.zeros((n, len(vocab)), dtype=np.float32)
+    for i, toks in enumerate(tokenized):
+        for w in toks:
+            mat[i, vocab[w]] += idf[w]
+
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return mat / norms
 
 
 def _fill_missing_embeddings(embeddings: list) -> "np.ndarray":
