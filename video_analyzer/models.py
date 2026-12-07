@@ -53,6 +53,7 @@ class VideoMetadata:
     upload_date: str | None = None
     source_url: str | None = None
     native_chapters: list[dict] = field(default_factory=list)
+    video_id: str | None = None     # stable store key (YouTube id or file-derived)
 
 
 @dataclass

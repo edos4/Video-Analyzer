@@ -11,8 +11,8 @@ if TYPE_CHECKING:
 
 class Store(ABC):
     @abstractmethod
-    def upsert(self, frames: list["AlignedFrame"], video_title: str) -> None:
-        """Insert or replace all frames for a video."""
+    def upsert(self, frames: list["AlignedFrame"], video_id: str, video_title: str) -> None:
+        """Insert or replace all frames for a video, keyed by video_id."""
 
     @abstractmethod
     def query_by_text_embedding(self, query_embedding: "np.ndarray", top_k: int = 5) -> list[dict]:  # noqa: F821

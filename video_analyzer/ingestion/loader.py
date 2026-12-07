@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 
 from video_analyzer.models import VideoMetadata
+from video_analyzer.utils import youtube_video_id
 
 
 @dataclass
@@ -81,13 +82,15 @@ def metadata_from_local(path: Path, cap: VideoCapture) -> VideoMetadata:
     if info_path is not None:
         with open(info_path, encoding="utf-8") as f:
             info = json.load(f)
+        source_url = info.get("webpage_url") or info.get("original_url")
         return VideoMetadata(
             title=info.get("title") or path.stem,
             duration=float(info.get("duration") or cap.duration),
             uploader=info.get("uploader"),
             upload_date=info.get("upload_date"),
-            source_url=info.get("webpage_url") or info.get("original_url"),
+            source_url=source_url,
             native_chapters=info.get("chapters") or [],
+            video_id=info.get("id") or youtube_video_id(source_url or ""),
         )
 
     import hashlib
@@ -98,4 +101,5 @@ def metadata_from_local(path: Path, cap: VideoCapture) -> VideoMetadata:
         title=title,
         duration=cap.duration,
         source_url=str(path),
+        video_id=f"file_{fingerprint}",
     )

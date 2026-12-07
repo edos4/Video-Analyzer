@@ -158,10 +158,41 @@ def sanitize_title(title: str, max_len: int = 80) -> str:
 
 YOUTUBE_KEEP_PARAMS = {"v", "t"}  # keep video id and optional start time
 
+# Path prefixes that carry the video id as the next segment, e.g.
+# youtube.com/shorts/<id>, /embed/<id>, /live/<id>, /v/<id>.
+_YOUTUBE_ID_PATH_PREFIXES = ("shorts", "embed", "live", "v")
+
+
+def youtube_video_id(url: str) -> str | None:
+    """Return the 11-char YouTube video id from any common URL shape, else None.
+
+    Handles watch?v=, youtu.be/<id>, /shorts/<id>, /embed/<id>, /live/<id>, /v/<id>.
+    """
+    parsed = urlparse(url)
+    netloc = parsed.netloc.lower()
+
+    if netloc in ("youtu.be", "www.youtu.be"):
+        vid = parsed.path.lstrip("/").split("/")[0]
+        return vid or None
+
+    if "youtube.com" not in netloc:
+        return None
+
+    qs = parse_qs(parsed.query)
+    if qs.get("v"):
+        return qs["v"][0]
+
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0] in _YOUTUBE_ID_PATH_PREFIXES:
+        return parts[1]
+    return None
+
+
 def normalize_youtube_url(url: str) -> str:
     """Strip playlist, index, and other irrelevant params from a YouTube URL.
 
-    Handles youtu.be short links too.
+    Handles youtu.be short links and /shorts/, /embed/, /live/ paths by
+    rewriting them to the canonical watch?v=ID form.
     """
     parsed = urlparse(url)
 
@@ -176,6 +207,15 @@ def normalize_youtube_url(url: str) -> str:
 
     if "youtube.com" not in parsed.netloc:
         return url  # not a YouTube URL — return as-is
+
+    # /shorts/<id>, /embed/<id>, /live/<id>, /v/<id> → watch?v=<id>
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0] in _YOUTUBE_ID_PATH_PREFIXES:
+        qs = parse_qs(parsed.query)
+        params = {"v": parts[1]}
+        if "t" in qs:
+            params["t"] = qs["t"][0]
+        return "https://www.youtube.com/watch?" + urlencode(params)
 
     qs = parse_qs(parsed.query)
     filtered = {k: v[0] for k, v in qs.items() if k in YOUTUBE_KEEP_PARAMS}

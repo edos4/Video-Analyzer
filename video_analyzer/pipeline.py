@@ -327,7 +327,8 @@ def run(
             store_path = output_dir / "store"
             log("Upserting frames to LanceDB store…")
             store = LanceDBStore(store_path)
-            store.upsert(aligned, metadata.title)
+            video_id = metadata.video_id or sanitize_title(metadata.title)
+            store.upsert(aligned, video_id, metadata.title)
             log(f"Store: {store_path}")
         except Exception as e:
             warn.add(f"LanceDB store failed: {e}")
