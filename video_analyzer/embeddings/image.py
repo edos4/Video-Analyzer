@@ -13,6 +13,10 @@ class ImageEncoder(ABC):
     def encode(self, images: list[np.ndarray]) -> np.ndarray:
         """Encode a list of RGB HWC uint8 images → (N, D) float32 embeddings."""
 
+    def encode_text(self, texts: list[str]) -> np.ndarray:
+        """Encode text into the same space as images, for text→image search."""
+        raise NotImplementedError(f"{type(self).__name__} does not support text encoding")
+
 
 class SigLIP2Encoder(ImageEncoder):
     """google/siglip2-base-patch16-224 — good balance of quality and size."""
@@ -50,6 +54,15 @@ class SigLIP2Encoder(ImageEncoder):
             feats = self._model.get_image_features(**inputs)
         return feats.cpu().float().numpy()
 
+    def encode_text(self, texts: list[str]) -> np.ndarray:
+        self._load()
+        import torch
+
+        inputs = self._processor(text=texts, return_tensors="pt", padding=True, truncation=True).to(self._device)
+        with torch.no_grad():
+            feats = self._model.get_text_features(**inputs)
+        return feats.cpu().float().numpy()
+
 
 class CLIPEncoder(ImageEncoder):
     """openai/clip-vit-base-patch32 — smaller, widely supported fallback."""
@@ -85,6 +98,15 @@ class CLIPEncoder(ImageEncoder):
         inputs = self._processor(images=pils, return_tensors="pt", padding=True).to(self._device)
         with torch.no_grad():
             feats = self._model.get_image_features(**inputs)
+        return feats.cpu().float().numpy()
+
+    def encode_text(self, texts: list[str]) -> np.ndarray:
+        self._load()
+        import torch
+
+        inputs = self._processor(text=texts, return_tensors="pt", padding=True, truncation=True).to(self._device)
+        with torch.no_grad():
+            feats = self._model.get_text_features(**inputs)
         return feats.cpu().float().numpy()
 
 

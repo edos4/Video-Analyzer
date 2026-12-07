@@ -112,6 +112,8 @@ def query(
     question: str = typer.Argument(..., help="Search query"),
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to return"),
     context: int = typer.Option(2, "--context", "-c", help="Adjacent frames to expand each result"),
+    answer: bool = typer.Option(False, "--answer", "-a", help="Have the configured LLM answer the question, not just list frames"),
+    config: Optional[Path] = typer.Option(None, "--config", help="YAML config (used for --answer's LLM)"),
 ):
     """Semantic search over a stored video analysis (requires full profile)."""
     from pathlib import Path
@@ -123,6 +125,23 @@ def query(
         store_path = store_path / "store"
 
     retriever = Retriever(store_path, context_window=context)
+
+    if answer:
+        from video_analyzer.summarizer.base import build_llm
+        cfg = _load_config(config, {})
+        answer_text, groups = retriever.answer(question, build_llm(cfg), top_k=top_k)
+        typer.echo(f'\nQ: {question}\n')
+        typer.echo(answer_text)
+        if groups:
+            typer.echo(typer.style("\nSources:", fg=typer.colors.BRIGHT_BLACK))
+            for group in groups:
+                match = next((r for r in group if r.score > 0), group[0])
+                typer.echo(typer.style(
+                    f"  {match.video_title} @ {match.timestamp:.1f}s (score {match.score:.3f})",
+                    fg=typer.colors.BRIGHT_BLACK,
+                ))
+        return
+
     groups = retriever.query_with_context(question, top_k=top_k)
 
     if not groups:

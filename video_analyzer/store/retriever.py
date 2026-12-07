@@ -4,10 +4,48 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from video_analyzer.store.lancedb_store import LanceDBStore
+
+if TYPE_CHECKING:
+    from video_analyzer.summarizer.base import LLM
+
+# Module-level model cache: loading BGE-M3 / SigLIP takes seconds and hundreds
+# of MB, so keep one instance per process instead of rebuilding per query.
+_TEXT_MODEL = None
+_IMAGE_MODEL = None
+
+
+def _get_text_model():
+    global _TEXT_MODEL
+    if _TEXT_MODEL is None:
+        from FlagEmbedding import BGEM3FlagModel
+        _TEXT_MODEL = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
+    return _TEXT_MODEL
+
+
+def _get_image_model():
+    global _IMAGE_MODEL
+    if _IMAGE_MODEL is None:
+        from video_analyzer.embeddings.image import SigLIP2Encoder
+        _IMAGE_MODEL = SigLIP2Encoder()
+    return _IMAGE_MODEL
+
+
+def embed_query(text: str) -> np.ndarray:
+    """Embed a query string with BGE-M3 (reuses a cached model)."""
+    model = _get_text_model()
+    result = model.encode([text], return_dense=True)
+    return result["dense_vecs"][0].astype(np.float32)
+
+
+def embed_query_image(text: str) -> np.ndarray:
+    """Embed a query into the image space (SigLIP text tower) for text→image search."""
+    model = _get_image_model()
+    return model.encode_text([text])[0].astype(np.float32)
 
 
 @dataclass
@@ -28,25 +66,38 @@ class Retriever:
         self._store = LanceDBStore(store_path)
         self.context_window = context_window
 
-    def query(self, text: str, top_k: int = 5) -> list[RetrievalResult]:
-        """Embed query text with BGE-M3 and return top_k matching frames."""
-        from FlagEmbedding import BGEM3FlagModel
-        model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
-        result = model.encode([text], return_dense=True)
-        query_emb = result["dense_vecs"][0].astype(np.float32)
+    def _row_to_result(self, r: dict, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            frame_idx=r["frame_idx"],
+            timestamp=r["timestamp"],
+            video_title=r["video_title"],
+            description=r["description"],
+            transcript=r["transcript"],
+            image_b64=r["image_b64"],
+            score=score,
+        )
 
+    def query(self, text: str, top_k: int = 5, search_images: bool = True) -> list[RetrievalResult]:
+        """Embed the query and return top_k matches across text and image vectors.
+
+        Text embeddings match spoken/written content (transcript + descriptions);
+        image embeddings match visual content (e.g. "show me the architecture
+        diagram"). Both are merged by score, then de-duplicated by frame.
+        """
+        query_emb = embed_query(text)
         rows = self._store.query_by_text_embedding(query_emb, top_k=top_k)
+
+        if search_images:
+            try:
+                img_emb = embed_query_image(text)
+                img_rows = self._store.query_by_image_embedding(img_emb, top_k=top_k)
+            except Exception:
+                img_rows = []
+            rows = _merge_rows(rows, img_rows)
+
         return [
-            RetrievalResult(
-                frame_idx=r["frame_idx"],
-                timestamp=r["timestamp"],
-                video_title=r["video_title"],
-                description=r["description"],
-                transcript=r["transcript"],
-                image_b64=r["image_b64"],
-                score=1.0 - r.get("_distance", 0.0),
-            )
-            for r in rows
+            self._row_to_result(r, 1.0 - r.get("_distance", 0.0))
+            for r in rows[:top_k]
         ]
 
     def query_with_context(self, text: str, top_k: int = 5) -> list[list[RetrievalResult]]:
@@ -55,14 +106,9 @@ class Retriever:
         if not matches or self.context_window == 0:
             return [[m] for m in matches]
 
-        # Fetch all frames for the video so we can expand adjacency
-        table = self._store._get_table()
-        if not matches:
-            return []
         video_title = matches[0].video_title
-        all_rows = table.search([0.0] * 1, vector_column_name="text_embedding").limit(100_000).to_list()
         all_rows = sorted(
-            (r for r in all_rows if r["video_title"] == video_title),
+            (r for r in self._store.all_rows() if r["video_title"] == video_title),
             key=lambda r: r["frame_idx"],
         )
         idx_map = {r["frame_idx"]: i for i, r in enumerate(all_rows)}
@@ -75,17 +121,69 @@ class Retriever:
                 continue
             lo = max(0, center - self.context_window)
             hi = min(len(all_rows) - 1, center + self.context_window)
-            group = []
-            for r in all_rows[lo:hi + 1]:
-                group.append(RetrievalResult(
-                    frame_idx=r["frame_idx"],
-                    timestamp=r["timestamp"],
-                    video_title=r["video_title"],
-                    description=r["description"],
-                    transcript=r["transcript"],
-                    image_b64=r["image_b64"],
-                    score=match.score if r["frame_idx"] == match.frame_idx else 0.0,
-                ))
+            group = [
+                self._row_to_result(
+                    r,
+                    match.score if r["frame_idx"] == match.frame_idx else 0.0,
+                )
+                for r in all_rows[lo:hi + 1]
+            ]
             groups.append(group)
 
         return groups
+
+    def answer(
+        self,
+        question: str,
+        llm: "LLM",
+        top_k: int = 5,
+        context_window: int | None = None,
+    ) -> tuple[str, list[list[RetrievalResult]]]:
+        """Retrieve relevant frames and have the LLM answer the question.
+
+        Returns (answer_text, context_groups). This turns `query` into actual
+        Q&A instead of a bare list of matching frames.
+        """
+        cw = self.context_window if context_window is None else context_window
+        if cw == 0:
+            matches = [[m] for m in self.query(question, top_k=top_k)]
+        else:
+            matches = self.query_with_context(question, top_k=top_k)
+
+        if not matches:
+            return "No relevant frames found.", []
+
+        blocks: list[str] = []
+        for group in matches:
+            for r in group:
+                parts = [f"[{r.video_title} @ {r.timestamp:.1f}s]"]
+                if r.description:
+                    parts.append(f"Visual: {r.description}")
+                if r.transcript:
+                    parts.append(f"Transcript: {r.transcript}")
+                blocks.append("\n".join(parts))
+
+        prompt = (
+            "Answer the question using only the video excerpts below. "
+            "Cite timestamps where useful. If the excerpts don't contain the "
+            "answer, say so.\n\n"
+            f"Question: {question}\n\n"
+            "Excerpts:\n" + "\n\n".join(blocks)
+        )
+        return llm.complete(prompt), matches
+
+
+def _merge_rows(text_rows: list[dict], image_rows: list[dict]) -> list[dict]:
+    """Merge two ranked result lists by distance, keeping the best per frame."""
+    best: dict[tuple, dict] = {}
+
+    def key(r: dict) -> tuple:
+        return (r["video_title"], r["frame_idx"])
+
+    for r in text_rows + image_rows:
+        k = key(r)
+        # Lower _distance is better; keep the best-scoring copy of each frame.
+        if k not in best or r.get("_distance", 1.0) < best[k].get("_distance", 1.0):
+            best[k] = r
+
+    return sorted(best.values(), key=lambda r: r.get("_distance", 1.0))

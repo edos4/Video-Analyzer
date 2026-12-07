@@ -382,9 +382,16 @@ video-analyzer query ./output/My_Video "show me the architecture diagram" --top-
 video-analyzer query <path> <question> \
   --top-k 5 \       # number of results
   --context 2       # expand each result with ±N adjacent frames
+
+# Ask the configured LLM to answer from the retrieved frames, not just list them
+video-analyzer query ./output/My_Video "what did they say about pricing?" --answer
 ```
 
-`query` accepts either the output directory or its `store/` subdirectory.
+`query` accepts either the output directory or its `store/` subdirectory. It
+searches both text and image embeddings, so visual questions like "show me the
+architecture diagram" match frames even when those words never appear in the
+transcript. `--answer` runs the configured summarizer LLM over the retrieved
+frames and prints a cited answer; without it you get the ranked frames.
 
 ---
 
