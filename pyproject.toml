@@ -13,6 +13,7 @@ dependencies = [
     "yt-dlp",
     "imagehash",
     "faster-whisper",
+    "av<19",  # PyAV 19 dropped av.open(metadata_errors=...), which faster-whisper calls
     "youtube-transcript-api",
     "anthropic",
     "openai",

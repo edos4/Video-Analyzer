@@ -77,7 +77,13 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 def get_device() -> str:
-    import torch
+    try:
+        import torch
+    except ImportError:
+        # torch is optional (simple profile). Callers that truly need it — the
+        # transformers VLM and embedding encoders — import it themselves; the
+        # ctranslate2-based whisper path just wants a CPU/CUDA hint.
+        return "cpu"
     if torch.cuda.is_available():
         return "cuda"
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
