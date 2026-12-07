@@ -155,20 +155,27 @@ def run(
 
     # ------------------------------------------------------------------ #
     # 6. VLM descriptions
-    # Skipped when vision_mode forces images directly into the summarizer,
-    # or in preflight mode. Required for text mode (summarizer needs descriptions).
+    # The summarizer needs descriptions in text mode. The `full` profile also
+    # needs them regardless of mode: descriptions populate the store and the
+    # text embeddings, so a vision-capable summarizer must not starve RAG of
+    # the only visual signal (otherwise "show me the diagram" matches nothing).
     # ------------------------------------------------------------------ #
     from video_analyzer.summarizer.base import build_llm as _build_llm_probe
     _llm_probe = _build_llm_probe(config)
-    use_vision = (
-        config.summarizer.vision_mode == "vision"
-        or (config.summarizer.vision_mode == "auto" and _llm_probe.supports_vision)
-    )
-    run_vlm = (
-        config.profile in ("standard", "full")
-        and config.vlm.enabled
-        and not use_vision
-    )
+    use_vision = _uses_vision(config, _llm_probe.supports_vision)
+    run_vlm = _should_run_vlm(config, use_vision)
+
+    if (
+        config.profile == "full"
+        and use_vision
+        and not config.vlm.enabled
+        and not config.preflight
+    ):
+        warn.add(
+            "Full profile without a VLM: frame descriptions and visual text "
+            "embeddings will be empty, so image queries can only match via the "
+            "SigLIP image index. Enable vlm to index frames by description."
+        )
 
     if run_vlm and not config.preflight:
         from video_analyzer.vlm.base import build_vlm
@@ -378,6 +385,33 @@ def run(
     )
     log(f"Done! Output: {out_file}")
     return output_dir
+
+
+# ------------------------------------------------------------------ #
+# Stage gating helpers
+# ------------------------------------------------------------------ #
+
+def _uses_vision(config: Config, llm_supports_vision: bool) -> bool:
+    """Whether frames are sent directly to the summarizer (vs. VLM text)."""
+    return (
+        config.summarizer.vision_mode == "vision"
+        or (config.summarizer.vision_mode == "auto" and llm_supports_vision)
+    )
+
+
+def _should_run_vlm(config: Config, use_vision: bool) -> bool:
+    """Whether the VLM describe stage runs.
+
+    Descriptions feed the summarizer in text mode and the store/embeddings in
+    the full profile, so the full profile runs the VLM even when the summarizer
+    also receives the images directly.
+    """
+    need_descriptions = (not use_vision) or (config.profile == "full")
+    return (
+        config.profile in ("standard", "full")
+        and config.vlm.enabled
+        and need_descriptions
+    )
 
 
 # ------------------------------------------------------------------ #

@@ -8,6 +8,7 @@ import pytest
 
 from video_analyzer.config import Config
 from video_analyzer.models import AlignedFrame, KeyFrame, TranscriptSegment, VideoMetadata
+from video_analyzer.pipeline import _should_run_vlm, _uses_vision
 
 
 def _make_config(profile: str, **kwargs) -> Config:
@@ -32,60 +33,56 @@ def test_simple_profile_skips_vlm():
     """VLM stage must not run on simple profile even if vlm.enabled=True."""
     cfg = _make_config("simple")
     cfg.vlm.enabled = True  # explicitly on — profile should still gate it
-
-    from video_analyzer.summarizer.base import LLM
-
-    class _TextOnlyLLM(LLM):
-        supports_vision = False
-        def complete(self, prompt): return "summary"
-
-    use_vision = False
-    run_vlm = (
-        cfg.profile in ("standard", "full")
-        and cfg.vlm.enabled
-        and not use_vision
-    )
-    assert run_vlm is False
+    assert _should_run_vlm(cfg, use_vision=False) is False
 
 
 def test_standard_profile_runs_vlm_when_enabled():
     cfg = _make_config("standard")
     cfg.vlm.enabled = True
-    use_vision = False
-
-    run_vlm = (
-        cfg.profile in ("standard", "full")
-        and cfg.vlm.enabled
-        and not use_vision
-    )
-    assert run_vlm is True
+    assert _should_run_vlm(cfg, use_vision=False) is True
 
 
 def test_standard_profile_skips_vlm_when_disabled():
     cfg = _make_config("standard")
     cfg.vlm.enabled = False
-    use_vision = False
-
-    run_vlm = (
-        cfg.profile in ("standard", "full")
-        and cfg.vlm.enabled
-        and not use_vision
-    )
-    assert run_vlm is False
+    assert _should_run_vlm(cfg, use_vision=False) is False
 
 
-def test_vlm_skipped_when_vision_mode_active():
-    """If the LLM handles vision directly, VLM stage is skipped regardless of profile."""
+def test_vlm_skipped_when_vision_mode_active_for_standard():
+    """Standard + LLM vision: descriptions aren't needed anywhere, so skip VLM."""
     cfg = _make_config("standard")
     cfg.vlm.enabled = True
-    use_vision = True  # LLM handles images — VLM not needed
+    assert _should_run_vlm(cfg, use_vision=True) is False
 
-    run_vlm = (
-        cfg.profile in ("standard", "full")
-        and cfg.vlm.enabled
-        and not use_vision
-    )
-    assert run_vlm is False
+
+def test_full_profile_runs_vlm_even_when_vision_mode_active():
+    """Regression (B5): full profile needs descriptions for store + text embeddings,
+    even though the summarizer also gets the images directly."""
+    cfg = _make_config("full")
+    cfg.vlm.enabled = True
+    assert _should_run_vlm(cfg, use_vision=True) is True
+
+
+def test_full_profile_skips_vlm_when_disabled():
+    cfg = _make_config("full")
+    cfg.vlm.enabled = False
+    assert _should_run_vlm(cfg, use_vision=True) is False
+
+
+# ── vision-mode resolution ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode,supports,expected", [
+    ("vision", False, True),
+    ("vision", True, True),
+    ("text", True, False),
+    ("text", False, False),
+    ("auto", True, True),
+    ("auto", False, False),
+])
+def test_uses_vision(mode, supports, expected):
+    cfg = _make_config("simple")
+    cfg.summarizer.vision_mode = mode
+    assert _uses_vision(cfg, supports) is expected
 
 
 # ── Embeddings gating ─────────────────────────────────────────────────────────
