@@ -505,8 +505,8 @@ chapter_summaries, final_summary = map_reduce(
 ## Development
 
 ```bash
-git clone https://github.com/anthropics/video-analyzer
-cd video-analyzer
+git clone https://github.com/edos4/Video-Analyzer
+cd Video-Analyzer
 pip install -e ".[full,dev]"
 pytest tests/
 ```
