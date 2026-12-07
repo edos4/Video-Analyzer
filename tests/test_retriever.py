@@ -10,9 +10,10 @@ import pytest
 import video_analyzer.store.retriever as R
 
 
-def _row(frame_idx, ts, title="V", dist=0.1, desc="d", tr="t"):
+def _row(frame_idx, ts, title="V", dist=0.1, desc="d", tr="t", video_id=None):
     return {
         "frame_idx": frame_idx, "timestamp": ts, "video_title": title,
+        "video_id": video_id if video_id is not None else title,
         "description": desc, "transcript": tr, "image_b64": "",
         "_distance": dist,
     }
@@ -133,6 +134,28 @@ def test_query_with_context_uses_real_rows_not_dummy_vector():
     assert len(groups) == 1
     frames = [r.frame_idx for r in groups[0]]
     assert frames == [1, 2, 3]  # ±1 around frame 2
+
+
+def test_query_with_context_does_not_mix_same_title_videos():
+    """Regression: context expansion keys on video_id, so two videos sharing a
+    title don't leak each other's frames into the context window."""
+    all_rows = [
+        _row(0, 0.0, title="Same", video_id="vidA", dist=0.0),
+        _row(1, 5.0, title="Same", video_id="vidA", dist=1.0),
+        _row(0, 0.0, title="Same", video_id="vidB", dist=1.0),
+        _row(1, 5.0, title="Same", video_id="vidB", dist=1.0),
+    ]
+    store = _FakeStore(text_rows=[_row(0, 0.0, title="Same", video_id="vidA", dist=0.0)], all_rows=all_rows)
+    retriever = R.Retriever.__new__(R.Retriever)
+    retriever._store = store
+    retriever.context_window = 2
+
+    with patch.object(R, "embed_query", return_value=np.array([1.0], np.float32)), \
+         patch.object(R, "embed_query_image", return_value=np.array([1.0], np.float32)):
+        groups = retriever.query_with_context("x", top_k=1)
+
+    # Every expanded frame must belong to vidA only.
+    assert {r.video_id for group in groups for r in group} == {"vidA"}
 
 
 def test_answer_calls_llm_with_excerpts():

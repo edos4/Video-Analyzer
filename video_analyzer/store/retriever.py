@@ -52,6 +52,7 @@ def embed_query_image(text: str) -> np.ndarray:
 class RetrievalResult:
     frame_idx: int
     timestamp: float
+    video_id: str
     video_title: str
     description: str
     transcript: str
@@ -70,6 +71,7 @@ class Retriever:
         return RetrievalResult(
             frame_idx=r["frame_idx"],
             timestamp=r["timestamp"],
+            video_id=r.get("video_id", ""),
             video_title=r["video_title"],
             description=r["description"],
             transcript=r["transcript"],
@@ -106,9 +108,11 @@ class Retriever:
         if not matches or self.context_window == 0:
             return [[m] for m in matches]
 
-        video_title = matches[0].video_title
+        # Expand within the matched video only. Key on video_id (not title):
+        # two videos can share a title, and we must not mix their frames.
+        video_id = matches[0].video_id
         all_rows = sorted(
-            (r for r in self._store.all_rows() if r["video_title"] == video_title),
+            (r for r in self._store.all_rows() if r.get("video_id", "") == video_id),
             key=lambda r: r["frame_idx"],
         )
         idx_map = {r["frame_idx"]: i for i, r in enumerate(all_rows)}
@@ -178,7 +182,10 @@ def _merge_rows(text_rows: list[dict], image_rows: list[dict]) -> list[dict]:
     best: dict[tuple, dict] = {}
 
     def key(r: dict) -> tuple:
-        return (r["video_title"], r["frame_idx"])
+        # video_id uniquely identifies a video; fall back to title for rows
+        # written by older stores that predate the video_id column.
+        vid = r.get("video_id") or r.get("video_title", "")
+        return (vid, r["frame_idx"])
 
     for r in text_rows + image_rows:
         k = key(r)
