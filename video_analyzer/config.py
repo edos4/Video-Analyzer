@@ -90,6 +90,7 @@ class OutputConfig(BaseModel):
 class PipelineConfig(BaseModel):
     batch_size: int = 100
     cache_dir: str = ".cache"
+    llm_concurrency: int = 4  # parallel map chunks per chapter
 
 
 class Config(BaseModel):

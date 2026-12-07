@@ -7,8 +7,19 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 
+class OutputTruncated(RuntimeError):
+    """Raised when a backend stops generating because it hit max output tokens.
+
+    Callers can catch this to split the input and retry, rather than silently
+    using a cut-off response.
+    """
+
+
 class LLM(ABC):
     supports_vision: bool = False
+    # Maximum output tokens per completion. Backends signal truncation by
+    # raising OutputTruncated when the model stops at this ceiling.
+    max_output_tokens: int = 4096
 
     @abstractmethod
     def complete(self, prompt: str) -> str:

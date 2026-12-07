@@ -1,9 +1,8 @@
-You are analyzing a segment of a video. Your job is maximum extraction — do not summarize or omit anything.
+You are analyzing a segment of a video. Extract the key content faithfully — do not invent, and do not drop specifics.
 
 Goal: {{ goal }}
 
-Extract EVERY concept, fact, diagram description, code snippet, number, name, definition, and argument from the material below.
-Be exhaustive. Use bullet points. Preserve technical terminology exactly.
+For the material below, capture every concept, fact, diagram, code snippet, number, name, definition, and argument that is relevant to the goal. Be specific and use bullet points. Preserve technical terminology exactly. Prefer concrete details over generalities — a short, information-dense extraction is better than a long, vague one.
 
 ---
 {% for frame in frames %}

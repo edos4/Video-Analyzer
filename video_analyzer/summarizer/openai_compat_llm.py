@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from video_analyzer.summarizer.base import LLM
+from video_analyzer.summarizer.base import LLM, OutputTruncated
 
 
 class OpenAICompatLLM(LLM):
@@ -38,9 +38,12 @@ class OpenAICompatLLM(LLM):
         resp = client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=4096,
+            max_tokens=self.max_output_tokens,
         )
-        return resp.choices[0].message.content.strip()
+        choice = resp.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            raise OutputTruncated(f"{type(self).__name__} hit max_output_tokens")
+        return choice.message.content.strip()
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
     def complete_with_images(
@@ -59,6 +62,9 @@ class OpenAICompatLLM(LLM):
         resp = client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": content}],
-            max_tokens=4096,
+            max_tokens=self.max_output_tokens,
         )
-        return resp.choices[0].message.content.strip()
+        choice = resp.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            raise OutputTruncated(f"{type(self).__name__} hit max_output_tokens")
+        return choice.message.content.strip()

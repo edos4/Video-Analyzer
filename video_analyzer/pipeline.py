@@ -366,6 +366,9 @@ def run(
         max_context_fraction=config.summarizer.max_context_fraction,
         use_vision=use_vision,
         progress_cb=log,
+        cache_dir=None if config.no_cache else cache_dir,
+        max_workers=config.pipeline.llm_concurrency,
+        warnings=warn.warnings,
     )
 
     # ------------------------------------------------------------------ #

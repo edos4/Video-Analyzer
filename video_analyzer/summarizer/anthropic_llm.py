@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from video_analyzer.summarizer.base import LLM
+from video_analyzer.summarizer.base import LLM, OutputTruncated
 
 
 class AnthropicLLM(LLM):
@@ -35,9 +35,11 @@ class AnthropicLLM(LLM):
         client = self._get_client()
         msg = client.messages.create(
             model=self.model,
-            max_tokens=4096,
+            max_tokens=self.max_output_tokens,
             messages=[{"role": "user", "content": prompt}],
         )
+        if getattr(msg, "stop_reason", None) == "max_tokens":
+            raise OutputTruncated(f"{type(self).__name__} hit max_output_tokens")
         return msg.content[0].text.strip()
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
@@ -63,7 +65,9 @@ class AnthropicLLM(LLM):
         content.append({"type": "text", "text": prompt})
         msg = client.messages.create(
             model=self.model,
-            max_tokens=4096,
+            max_tokens=self.max_output_tokens,
             messages=[{"role": "user", "content": content}],
         )
+        if getattr(msg, "stop_reason", None) == "max_tokens":
+            raise OutputTruncated(f"{type(self).__name__} hit max_output_tokens")
         return msg.content[0].text.strip()
