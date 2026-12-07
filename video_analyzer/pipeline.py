@@ -311,14 +311,23 @@ def run(
     # ------------------------------------------------------------------ #
     from video_analyzer.alignment.chapters import build_chapters
 
-    log("Detecting chapters…")
-    chapters: list[Chapter] = build_chapters(
-        aligned,
-        metadata,
-        breakpoint_threshold=config.chapters.breakpoint_threshold,
-        min_chapter_duration=config.chapters.min_chapter_duration,
-    )
-    log(f"Found {len(chapters)} chapters")
+    if config.chapters.enabled:
+        log("Detecting chapters…")
+        chapters: list[Chapter] = build_chapters(
+            aligned,
+            metadata,
+            breakpoint_threshold=config.chapters.breakpoint_threshold,
+            min_chapter_duration=config.chapters.min_chapter_duration,
+        )
+        log(f"Found {len(chapters)} chapters")
+    else:
+        # Chapters disabled: summarize the whole video as a single section.
+        chapters = [Chapter(
+            frames=aligned,
+            start_time=aligned[0].frame.timestamp if aligned else 0.0,
+            end_time=metadata.duration,
+        )] if aligned else []
+        log("Chapter detection disabled — treating the video as one chapter")
 
     # ------------------------------------------------------------------ #
     # 9. Preflight report (no LLM calls)
