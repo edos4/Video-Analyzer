@@ -10,10 +10,23 @@ import numpy as np
 
 from video_analyzer.ingestion.loader import VideoCapture
 from video_analyzer.models import KeyFrame
-from video_analyzer.utils import encode_jpeg
+from video_analyzer.utils import resize_image
 
 # Thumbnail size used for pixel-diff comparison — small enough for speed, large enough to be meaningful
 _DIFF_SIZE = (128, 72)
+
+
+def _encode_bgr(bgr: np.ndarray, target_long_edge: int | None) -> bytes:
+    """BGR frame → resized RGB JPEG bytes (resize before encode, not after)."""
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    if target_long_edge:
+        rgb = resize_image(rgb, target_long_edge)
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
 
 
 class FrameExtractor(ABC):
@@ -22,8 +35,13 @@ class FrameExtractor(ABC):
         self,
         cap: VideoCapture,
         progress_cb: Callable[[int, int], None] | None = None,
+        target_long_edge: int | None = None,
     ) -> list[KeyFrame]:
-        """Extract key frames. Returns KeyFrames with RGB images at full source resolution."""
+        """Extract key frames.
+
+        When `target_long_edge` is set, frames are resized to it before JPEG
+        encoding so full-resolution frames are never encoded then thrown away.
+        """
 
 
 class FixedIntervalExtractor(FrameExtractor):
@@ -32,20 +50,30 @@ class FixedIntervalExtractor(FrameExtractor):
     def __init__(self, every_n_frames: int = 30):
         self.every_n_frames = every_n_frames
 
-    def extract(self, cap: VideoCapture, progress_cb=None) -> list[KeyFrame]:
+    def extract(
+        self,
+        cap: VideoCapture,
+        progress_cb=None,
+        target_long_edge: int | None = None,
+    ) -> list[KeyFrame]:
         from tqdm import tqdm
 
         frames: list[KeyFrame] = []
-        frame_idx = 0
         cap._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        frame_idx = 0
         with tqdm(total=cap.frame_count, desc="Extracting frames", unit="fr") as bar:
             while True:
-                ret, bgr = cap._cap.read()
-                if not ret:
+                # grab() advances without decoding; only retrieve() the frames we keep.
+                if not cap._cap.grab():
                     break
                 if frame_idx % self.every_n_frames == 0:
-                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    frames.append(KeyFrame(frame_idx=frame_idx, timestamp=frame_idx / cap.fps, image=encode_jpeg(rgb)))
+                    ret, bgr = cap._cap.retrieve()
+                    if ret:
+                        frames.append(KeyFrame(
+                            frame_idx=frame_idx,
+                            timestamp=frame_idx / cap.fps,
+                            image=_encode_bgr(bgr, target_long_edge),
+                        ))
                 frame_idx += 1
                 bar.update(1)
         return frames
@@ -66,7 +94,12 @@ class PixelDiffExtractor(FrameExtractor):
         self.threshold = threshold
         self.min_interval_secs = min_interval_secs
 
-    def extract(self, cap: VideoCapture, progress_cb=None) -> list[KeyFrame]:
+    def extract(
+        self,
+        cap: VideoCapture,
+        progress_cb=None,
+        target_long_edge: int | None = None,
+    ) -> list[KeyFrame]:
         from tqdm import tqdm
 
         frames: list[KeyFrame] = []
@@ -93,8 +126,11 @@ class PixelDiffExtractor(FrameExtractor):
                     diff = np.mean(np.abs(thumb.astype(np.float32) - last_thumb.astype(np.float32))) / 255.0
 
                 if diff >= self.threshold or frames_since_last >= min_interval_frames:
-                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    frames.append(KeyFrame(frame_idx=frame_idx, timestamp=frame_idx / cap.fps, image=encode_jpeg(rgb)))
+                    frames.append(KeyFrame(
+                        frame_idx=frame_idx,
+                        timestamp=frame_idx / cap.fps,
+                        image=_encode_bgr(bgr, target_long_edge),
+                    ))
                     last_selected_idx = frame_idx
                     last_thumb = thumb
 
@@ -111,7 +147,12 @@ class PySceneDetectExtractor(FrameExtractor):
         self.threshold = threshold
         self.min_interval_secs = min_interval_secs
 
-    def extract(self, cap: VideoCapture, progress_cb=None) -> list[KeyFrame]:
+    def extract(
+        self,
+        cap: VideoCapture,
+        progress_cb=None,
+        target_long_edge: int | None = None,
+    ) -> list[KeyFrame]:
         from scenedetect import open_video, SceneManager
         from scenedetect.detectors import ContentDetector
 
@@ -141,17 +182,25 @@ class PySceneDetectExtractor(FrameExtractor):
                 scene_ts_set.add(ts)
             fi += interval_frames
 
-        # Single pass: read only the selected frame indices in order
+        # Single pass: grab every frame, retrieve only the selected indices.
         selected = sorted(scene_idx_map.keys())
+        wanted = set(selected)
         scene_frames: list[KeyFrame] = []
         cap._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        for frame_idx in selected:
-            cap._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, bgr = cap._cap.read()
-            if not ret:
-                continue
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            scene_frames.append(KeyFrame(frame_idx=frame_idx, timestamp=scene_idx_map[frame_idx], image=encode_jpeg(rgb)))
+        frame_idx = 0
+        max_idx = selected[-1] if selected else -1
+        while frame_idx <= max_idx:
+            if not cap._cap.grab():
+                break
+            if frame_idx in wanted:
+                ret, bgr = cap._cap.retrieve()
+                if ret:
+                    scene_frames.append(KeyFrame(
+                        frame_idx=frame_idx,
+                        timestamp=scene_idx_map[frame_idx],
+                        image=_encode_bgr(bgr, target_long_edge),
+                    ))
+            frame_idx += 1
 
         return scene_frames
 

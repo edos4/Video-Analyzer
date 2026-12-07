@@ -20,7 +20,6 @@ from video_analyzer.utils import (
     get_processing_resolution,
     is_youtube_url,
     normalize_youtube_url,
-    resize_jpeg,
     sanitize_title,
 )
 
@@ -84,9 +83,8 @@ def run(
             frames = extractor.extract(
                 cap,
                 progress_cb=lambda i, t: log(f"  frames {i}/{t}") if i % 500 == 0 else None,
+                target_long_edge=processing_res,
             )
-        for kf in frames:
-            kf.image = resize_jpeg(kf.image, processing_res)
 
         log(f"Extracted {len(frames)} frames")
         cache_save(cache_dir, "frames", video_path, frames_cache_cfg, frames)
