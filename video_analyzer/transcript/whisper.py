@@ -15,8 +15,10 @@ from video_analyzer.transcript.base import TranscriptProvider
 
 
 class WhisperProvider(TranscriptProvider):
-    """Transcribes via faster-whisper, with automatic fallback chain:
-    faster-whisper CUDA → faster-whisper CPU
+    """Transcribes via faster-whisper, with an automatic fallback chain:
+    faster-whisper CUDA → transformers CUDA → faster-whisper CPU.
+
+    VAD is enabled so stretches of silence don't produce hallucinated text.
     """
 
     def __init__(self, model_size: str = "base"):
@@ -36,7 +38,12 @@ class WhisperProvider(TranscriptProvider):
                 return self._transcribe_faster_whisper(video_path, "cuda")
             except Exception as e:
                 print(f"  faster-whisper CUDA failed ({type(e).__name__}: {e})")
-                print(f"  Falling back to faster-whisper CPU…")
+            try:
+                print("  Falling back to transformers CUDA…")
+                return self._transcribe_transformers(video_path, "cuda")
+            except Exception as e:
+                print(f"  transformers CUDA failed ({type(e).__name__}: {e})")
+            print("  Falling back to faster-whisper CPU…")
 
         return self._transcribe_faster_whisper(video_path, "cpu")
 
@@ -50,7 +57,10 @@ class WhisperProvider(TranscriptProvider):
 
         compute_type = "float16" if device == "cuda" else "int8"
         model = WhisperModel(self.model_size, device=device, compute_type=compute_type)
-        segments_iter, info = model.transcribe(str(video_path), beam_size=5)
+        # vad_filter=True strips silence so the model doesn't invent words on it.
+        segments_iter, info = model.transcribe(
+            str(video_path), beam_size=5, vad_filter=True,
+        )
 
         duration = info.duration or 0
         segs: list[TranscriptSegment] = []
@@ -70,7 +80,6 @@ class WhisperProvider(TranscriptProvider):
     def _transcribe_transformers(self, video_path: Path, device: str) -> list[TranscriptSegment]:
         import torch
         from transformers import pipeline as hf_pipeline
-        from tqdm import tqdm
 
         model_id = f"openai/whisper-{self.model_size}"
         dtype = torch.float16 if device == "cuda" else torch.float32
@@ -83,12 +92,11 @@ class WhisperProvider(TranscriptProvider):
             return_timestamps=True,
         )
 
-        # Extract audio path — transformers pipeline handles video files via ffmpeg
+        # The pipeline feeds video files to whisper via ffmpeg; chunk for memory.
         result = pipe(
             str(video_path),
             chunk_length_s=30,
             batch_size=8 if device == "cuda" else 1,
-            generate_kwargs={"language": "english"},
         )
 
         chunks = result.get("chunks", [])
