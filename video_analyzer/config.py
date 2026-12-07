@@ -67,7 +67,7 @@ class StorageConfig(BaseModel):
 
 
 class SummarizerConfig(BaseModel):
-    backend: Literal["anthropic", "openai_compat", "claude_code"] = "anthropic"
+    backend: Literal["anthropic", "openai_compat", "claude_code", "command_code"] = "anthropic"
     model: str = "claude-sonnet-4-6"
     base_url: str | None = None
     chunk_size: int = 10

@@ -34,4 +34,9 @@ def build_llm(config: "Config") -> LLM:  # noqa: F821
     if cfg.backend == "claude_code":
         from video_analyzer.summarizer.claude_code_llm import ClaudeCodeLLM
         return ClaudeCodeLLM(model=cfg.model if cfg.model != "claude-sonnet-4-6" else None)
+    if cfg.backend == "command_code":
+        from video_analyzer.summarizer.command_code_llm import CommandCodeLLM
+        # The shared default model name is Anthropic's; pass None so
+        # commandcode uses its own default model unless one is configured.
+        return CommandCodeLLM(model=cfg.model if cfg.model != "claude-sonnet-4-6" else None)
     raise ValueError(f"Unknown summarizer backend: {cfg.backend}")

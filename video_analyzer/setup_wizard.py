@@ -18,6 +18,7 @@ _PROFILES = {
 _SUMMARIZER_BACKENDS = {
     "anthropic": "Claude API  (claude-sonnet-4-6 by default)",
     "claude_code": "Claude Code session  (no API key needed — uses your existing `claude` auth)",
+    "command_code": "Command Code session  (no API key needed — uses your existing `commandcode` auth)",
     "openai_compat": "OpenAI-compatible endpoint  (OpenAI, Ollama, etc.)",
 }
 
@@ -111,6 +112,11 @@ def _check_ollama(base_url: str) -> bool:
 def _check_claude_cli() -> bool:
     import shutil
     return shutil.which("claude") is not None
+
+
+def _check_commandcode_cli() -> bool:
+    import shutil
+    return any(shutil.which(name) for name in ("commandcode", "cmd", "command-code", "cmdc"))
 
 
 def _build_config_dict(answers: dict) -> dict:
@@ -244,6 +250,13 @@ def run_wizard(output_path: Path | None = None) -> Path:
             _ok("claude CLI found")
         else:
             _warn("claude CLI not found. Install Claude Code: https://claude.ai/code")
+
+    elif backend == "command_code":
+        answers["summarizer_model"] = "claude-sonnet-4-6"
+        if _check_commandcode_cli():
+            _ok("commandcode CLI found")
+        else:
+            _warn("commandcode CLI not found. Install Command Code: https://commandcode.ai/docs")
 
     else:  # openai_compat
         answers["summarizer_base_url"] = typer.prompt(

@@ -209,15 +209,20 @@ def _run_setup_checks(cfg: "Config") -> None:  # noqa: F821
             "pip install 'video-analyzer[full]'" if not ok_full else "",
         )
 
-    # Device
+    # Device — torch is only required for the torch-backed stages (VLM via
+    # transformers, embeddings), which live in the standard/full profiles.
+    needs_torch = cfg.profile in ("standard", "full") or cfg.vlm.backend == "transformers"
     try:
         import torch
         from video_analyzer.utils import get_device
         device = get_device()
         _check(f"Device: {device}", True)
     except Exception:
-        _check("torch not available", False)
-        all_ok = False
+        if needs_torch:
+            _check("torch not available", False, "pip install 'video-analyzer[standard]'")
+            all_ok = False
+        else:
+            _check("torch not required for this profile", True)
 
     # ffmpeg
     has_ffmpeg = shutil.which("ffmpeg") is not None
@@ -242,6 +247,15 @@ def _run_setup_checks(cfg: "Config") -> None:  # noqa: F821
         has_claude = shutil.which("claude") is not None
         all_ok = all_ok and has_claude
         _check("claude CLI available", has_claude, "Install Claude Code: https://claude.ai/code")
+    elif cfg.summarizer.backend == "command_code":
+        has_cc = any(
+            shutil.which(name) for name in ("commandcode", "cmd", "command-code", "cmdc")
+        )
+        all_ok = all_ok and has_cc
+        _check(
+            "commandcode CLI available", has_cc,
+            "Install Command Code: https://commandcode.ai/docs",
+        )
     elif cfg.summarizer.backend == "openai_compat":
         try:
             import urllib.request

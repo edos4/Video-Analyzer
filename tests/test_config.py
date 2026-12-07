@@ -14,6 +14,14 @@ from video_analyzer.config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_config_paths(monkeypatch):
+    """Keep tests hermetic: don't pick up a real ./video-analyzer.yaml or
+    ~/.config/... config that happens to exist on the machine."""
+    import video_analyzer.config as config_module
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATHS", [])
+
+
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
 def test_no_config_gives_simple_profile():
