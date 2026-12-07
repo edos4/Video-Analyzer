@@ -98,13 +98,18 @@ def _detect_breakpoints(
 
     cut = float(depths.mean()) + max(0.5, threshold) * float(depths.std())
 
+    # A topic transition raises the depth across a *run* of adjacent gaps, not
+    # one. Collapse each contiguous above-cut run to its deepest gap so a single
+    # transition yields a single boundary instead of several.
+    candidates = _peak_candidate_indices(depths, cut)
+
+    # Accept a candidate only if it respects min_duration on both sides, so no
+    # chapter (including the last) is shorter than the floor.
     breakpoints = [0]
-    for i, depth in enumerate(depths):
-        if depth < cut:
-            continue
-        candidate_start = frames[i + 1].frame.timestamp
-        last_bp_time = frames[breakpoints[-1]].frame.timestamp
-        if candidate_start - last_bp_time >= min_duration:
+    for i in candidates:
+        start = frames[i + 1].frame.timestamp
+        last = frames[breakpoints[-1]].frame.timestamp
+        if start - last >= min_duration and video_duration - start >= min_duration:
             breakpoints.append(i + 1)
 
     breakpoints.append(len(frames))  # sentinel
@@ -119,6 +124,24 @@ def _detect_breakpoints(
         chapters.append(Chapter(frames=ch_frames, start_time=start_time, end_time=end_time))
 
     return chapters
+
+
+def _peak_candidate_indices(depths: "np.ndarray", cut: float) -> list[int]:
+    """Return the deepest gap index of each contiguous run above `cut`."""
+    candidates: list[int] = []
+    run_start: int | None = None
+    for i, d in enumerate(depths):
+        above = d >= cut
+        if above and run_start is None:
+            run_start = i
+        if not above and run_start is not None:
+            run = depths[run_start:i]
+            candidates.append(run_start + int(run.argmax()))
+            run_start = None
+    if run_start is not None:
+        run = depths[run_start:]
+        candidates.append(run_start + int(run.argmax()))
+    return candidates
 
 
 def _single_chapter(frames: list[AlignedFrame], video_duration: float) -> Chapter:

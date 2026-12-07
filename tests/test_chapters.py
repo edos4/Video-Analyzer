@@ -87,6 +87,28 @@ def test_min_chapter_duration_respected():
         assert c.end_time - c.start_time >= 60.0 or len(chapters) == 1
 
 
+def test_contiguous_boundary_run_collapses_to_one():
+    """Regression: a topic transition raises depth across several adjacent gaps;
+    they must collapse to a single boundary, not over-segment into tiny chapters."""
+    import numpy as np
+    from video_analyzer.alignment.chapters import _peak_candidate_indices
+
+    depths = np.array([0, 0, 0.9, 1.2, 1.0, 0.8, 0, 0, 0.7, 0.9, 0], dtype=np.float32)
+    peaks = _peak_candidate_indices(depths, cut=0.5)
+    assert peaks == [3, 9]  # deepest of each run
+
+
+def test_default_config_produces_valid_chapters():
+    """At the shipped defaults (threshold 0.85, min 30s) a 3-topic video yields
+    ~3 chapters and never a sub-30s chapter."""
+    frames = _topic_frames(["cooking", "finance", "music"], per_topic=20, step=10.0)
+    meta = VideoMetadata(title="t", duration=600.0)
+    chapters = build_chapters(frames, meta)  # defaults
+    assert len(chapters) >= 2
+    for c in chapters:
+        assert c.end_time - c.start_time >= 30.0
+
+
 # ── Q4: text embeddings (full profile) ───────────────────────────────────────
 
 def test_text_embeddings_produce_topic_split():
