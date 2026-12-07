@@ -1,8 +1,11 @@
-"""Top-level pipeline orchestration."""
+"""Top-level pipeline orchestration.
+
+`run()` is a thin orchestration layer; each stage lives in its own helper so the
+flow is readable and stages are independently testable.
+"""
 
 from __future__ import annotations
 
-import warnings as _warnings
 from pathlib import Path
 from typing import Callable
 
@@ -12,6 +15,7 @@ from video_analyzer.models import (
     Chapter,
     KeyFrame,
     PipelineWarnings,
+    TranscriptSegment,
     VideoMetadata,
 )
 from video_analyzer.utils import (
@@ -23,11 +27,13 @@ from video_analyzer.utils import (
     sanitize_title,
 )
 
+ProgressCb = Callable[[str], None] | None
+
 
 def run(
     config: Config,
     source: str,
-    progress_cb: Callable[[str], None] | None = None,
+    progress_cb: ProgressCb = None,
 ) -> Path:
     """Run the full pipeline. Returns path to the output directory."""
     warn = PipelineWarnings()
@@ -38,85 +44,154 @@ def run(
         else:
             print(msg)
 
-    # ------------------------------------------------------------------ #
-    # 1. Ingestion
-    # ------------------------------------------------------------------ #
+    video_path, metadata, output_dir, cache_dir = _ingest(config, source, log)
+
+    frames = _extract_frames(config, video_path, metadata, cache_dir, log)
+    frames = _deduplicate(config, frames, log)
+
+    transcript, provider_used, provider_failures = _transcribe(
+        config, source, video_path, metadata, cache_dir, log, warn,
+    )
+
+    log("Aligning transcript to frames…")
+    from video_analyzer.alignment.aligner import align
+    aligned: list[AlignedFrame] = align(frames, transcript)
+
+    from video_analyzer.summarizer.base import build_llm
+    llm = build_llm(config)
+    use_vision = _uses_vision(config, llm.supports_vision)
+
+    _warn_vision_without_vlm(config, use_vision, warn)
+    if _should_run_vlm(config, use_vision) and not config.preflight:
+        _describe_frames(config, aligned, video_path, cache_dir, log, warn)
+
+    if config.profile == "full" and not config.preflight:
+        aligned = _compute_embeddings(config, aligned, video_path, cache_dir, log, warn)
+
+    chapters = _detect_chapters(config, aligned, metadata, log)
+
+    if config.preflight:
+        _print_preflight(
+            aligned, chapters, config, metadata,
+            transcript_provider_used=provider_used,
+            transcript_provider_failures=provider_failures,
+            use_vision=use_vision,
+        )
+        return output_dir
+
+    _upsert_store(config, aligned, metadata, output_dir, log, warn)
+
+    chapter_summaries, final_summary = _summarize(
+        config, chapters, metadata, llm, use_vision, cache_dir, log, warn,
+    )
+
+    _write_output(config, chapters, chapter_summaries, final_summary, metadata, output_dir, log, warn)
+    return output_dir
+
+
+# ------------------------------------------------------------------ #
+# Stage: ingestion
+# ------------------------------------------------------------------ #
+
+def _ingest(
+    config: Config, source: str, log: Callable[[str], None],
+) -> tuple[Path, VideoMetadata, Path, Path]:
     output_root = Path(config.output.path)
 
     if is_youtube_url(source):
         from video_analyzer.ingestion.downloader import download_youtube
         log("Downloading video…")
-        cache_dir_tmp = output_root / ".dl_cache"
-        video_path, metadata = download_youtube(source, cache_dir_tmp)
+        video_path, metadata = download_youtube(source, output_root / ".dl_cache")
     else:
         from video_analyzer.ingestion.loader import load_video, metadata_from_local
         video_path = Path(source).expanduser()
         with load_video(video_path) as cap:
             metadata = metadata_from_local(video_path, cap)
 
-    safe_title = sanitize_title(metadata.title)
-    output_dir = output_root / safe_title
+    output_dir = output_root / sanitize_title(metadata.title)
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = output_dir / config.pipeline.cache_dir
 
     log(f"Video: {metadata.title} ({metadata.duration:.0f}s)")
+    return video_path, metadata, output_dir, cache_dir
 
-    # ------------------------------------------------------------------ #
-    # 2. Frame extraction
-    # ------------------------------------------------------------------ #
+
+# ------------------------------------------------------------------ #
+# Stage: frame extraction + dedup
+# ------------------------------------------------------------------ #
+
+def _extract_frames(
+    config: Config,
+    video_path: Path,
+    metadata: VideoMetadata,
+    cache_dir: Path,
+    log: Callable[[str], None],
+) -> list[KeyFrame]:
     from video_analyzer.extraction.extractor import build_extractor
     from video_analyzer.ingestion.loader import load_video
 
-    frames_cache_cfg = config.frames.model_dump()
+    cache_cfg = config.frames.model_dump()
     frames: list[KeyFrame] | None = None
     if not config.no_cache and "frames" not in config.redo_stages:
-        frames = cache_load(cache_dir, "frames", video_path, frames_cache_cfg)
+        frames = cache_load(cache_dir, "frames", video_path, cache_cfg)
 
-    if frames is None:
-        log("Extracting frames…")
-        extractor = build_extractor(config)
-        with load_video(video_path) as cap:
-            processing_res = (
-                config.frames.processing_resolution
-                or get_processing_resolution(metadata.duration, cap.long_edge)
-            )
-            frames = extractor.extract(
-                cap,
-                progress_cb=lambda i, t: log(f"  frames {i}/{t}") if i % 500 == 0 else None,
-                target_long_edge=processing_res,
-            )
-
-        log(f"Extracted {len(frames)} frames")
-        cache_save(cache_dir, "frames", video_path, frames_cache_cfg, frames)
-    else:
+    if frames is not None:
         log(f"Loaded {len(frames)} frames from cache")
+        return frames
 
-    # ------------------------------------------------------------------ #
-    # 3. Deduplication (Phase 1: pHash; Phase 2 after embeddings)
-    # ------------------------------------------------------------------ #
+    log("Extracting frames…")
+    extractor = build_extractor(config)
+    with load_video(video_path) as cap:
+        processing_res = (
+            config.frames.processing_resolution
+            or get_processing_resolution(metadata.duration, cap.long_edge)
+        )
+        frames = extractor.extract(
+            cap,
+            progress_cb=lambda i, t: log(f"  frames {i}/{t}") if i % 500 == 0 else None,
+            target_long_edge=processing_res,
+        )
+
+    log(f"Extracted {len(frames)} frames")
+    cache_save(cache_dir, "frames", video_path, cache_cfg, frames)
+    return frames
+
+
+def _deduplicate(
+    config: Config, frames: list[KeyFrame], log: Callable[[str], None],
+) -> list[KeyFrame]:
     from video_analyzer.extraction.deduplicator import deduplicate
-
     frames = deduplicate(frames, config.frames.dedup)
     log(f"After dedup: {len(frames)} frames")
+    return frames
 
-    # ------------------------------------------------------------------ #
-    # 4. Transcript
-    # ------------------------------------------------------------------ #
-    from video_analyzer.models import TranscriptSegment
+
+# ------------------------------------------------------------------ #
+# Stage: transcript
+# ------------------------------------------------------------------ #
+
+def _transcribe(
+    config: Config,
+    source: str,
+    video_path: Path,
+    metadata: VideoMetadata,
+    cache_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+) -> tuple[list[TranscriptSegment], str | None, list[tuple[str, str]]]:
     from video_analyzer.transcript.base import build_providers
 
+    cache_cfg = config.transcript.model_dump()
     transcript: list[TranscriptSegment] = []
-    transcript_cache_cfg = config.transcript.model_dump()
-    transcript_provider_used: str | None = None
-    transcript_provider_failures: list[tuple[str, str]] = []
+    provider_used: str | None = None
+    failures: list[tuple[str, str]] = []
 
     if not config.no_cache and "transcript" not in config.redo_stages:
-        cached = cache_load(cache_dir, "transcript", video_path, transcript_cache_cfg)
+        cached = cache_load(cache_dir, "transcript", video_path, cache_cfg)
         if cached:
-            transcript, transcript_provider_used = cached if isinstance(cached, tuple) else (cached, "cached")
+            transcript, provider_used = cached if isinstance(cached, tuple) else (cached, "cached")
 
     if not transcript:
-        providers = build_providers(config)
         if is_youtube_url(source):
             url = normalize_youtube_url(source)
         elif metadata.source_url and is_youtube_url(metadata.source_url):
@@ -124,18 +199,19 @@ def run(
             url = normalize_youtube_url(metadata.source_url)
         else:
             url = None
-        for provider in providers:
+
+        for provider in build_providers(config):
             name = type(provider).__name__
             try:
                 log(f"Transcribing with {name}…")
                 transcript = provider.transcribe(video_path, url=url)
                 if transcript:
-                    transcript_provider_used = name
+                    provider_used = name
                     log(f"Got {len(transcript)} transcript segments")
-                    cache_save(cache_dir, "transcript", video_path, transcript_cache_cfg, (transcript, name))
+                    cache_save(cache_dir, "transcript", video_path, cache_cfg, (transcript, name))
                     break
             except Exception as e:
-                transcript_provider_failures.append((name, str(e)))
+                failures.append((name, str(e)))
                 warn.add(f"Transcript provider {name} failed: {e}")
                 log(f"  {name} failed: {e}")
 
@@ -143,230 +219,260 @@ def run(
         warn.add("No transcript available — proceeding with frames only")
         log("No transcript — proceeding without")
 
-    # ------------------------------------------------------------------ #
-    # 5. Alignment
-    # ------------------------------------------------------------------ #
-    from video_analyzer.alignment.aligner import align
+    return transcript, provider_used, failures
 
-    log("Aligning transcript to frames…")
-    aligned: list[AlignedFrame] = align(frames, transcript)
 
-    # ------------------------------------------------------------------ #
-    # 6. VLM descriptions
-    # The summarizer needs descriptions in text mode. The `full` profile also
-    # needs them regardless of mode: descriptions populate the store and the
-    # text embeddings, so a vision-capable summarizer must not starve RAG of
-    # the only visual signal (otherwise "show me the diagram" matches nothing).
-    # ------------------------------------------------------------------ #
-    from video_analyzer.summarizer.base import build_llm as _build_llm_probe
-    _llm_probe = _build_llm_probe(config)
-    use_vision = _uses_vision(config, _llm_probe.supports_vision)
-    run_vlm = _should_run_vlm(config, use_vision)
+# ------------------------------------------------------------------ #
+# Stage: VLM descriptions
+# ------------------------------------------------------------------ #
 
-    if (
-        config.profile == "full"
-        and use_vision
-        and not config.vlm.enabled
-        and not config.preflight
-    ):
+def _warn_vision_without_vlm(config: Config, use_vision: bool, warn: PipelineWarnings) -> None:
+    if config.profile == "full" and use_vision and not config.vlm.enabled and not config.preflight:
         warn.add(
             "Full profile without a VLM: frame descriptions and visual text "
             "embeddings will be empty, so image queries can only match via the "
             "SigLIP image index. Enable vlm to index frames by description."
         )
 
-    if run_vlm and not config.preflight:
-        from video_analyzer.vlm.base import build_vlm
 
-        desc_cache_cfg = {**config.vlm.model_dump(), "frame_count": len(aligned)}
-        cached_descs: list[str | None] | None = None
-        if not config.no_cache and "vlm" not in config.redo_stages:
-            cached_descs = cache_load(cache_dir, "descriptions", video_path, desc_cache_cfg)
+def _describe_frames(
+    config: Config,
+    aligned: list[AlignedFrame],
+    video_path: Path,
+    cache_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+) -> None:
+    from video_analyzer.vlm.base import build_vlm
 
-        if cached_descs is not None:
-            for af, desc in zip(aligned, cached_descs):
-                af.frame.description = desc
-            log("Loaded VLM descriptions from cache")
-        else:
-            log(f"Running VLM ({config.vlm.backend})…")
-            try:
-                from tqdm import tqdm
-                vlm = build_vlm(config)
-                batch_size = config.pipeline.batch_size
-                with tqdm(total=len(aligned), desc="VLM descriptions", unit="frame") as bar:
-                    for batch_start in range(0, len(aligned), batch_size):
-                        batch = aligned[batch_start:batch_start + batch_size]
-                        images = [af.frame.decoded_image for af in batch]
-                        try:
-                            descriptions = vlm.describe_batch(images)
-                            for af, desc in zip(batch, descriptions):
-                                af.frame.description = desc
-                        except Exception as e:
-                            warn.add(f"VLM batch {batch_start}–{batch_start + len(batch)} failed: {e}")
-                            log(f"  VLM batch failed: {e}")
-                        bar.update(len(batch))
+    cache_cfg = {**config.vlm.model_dump(), "frame_count": len(aligned)}
+    cached: list[str | None] | None = None
+    if not config.no_cache and "vlm" not in config.redo_stages:
+        cached = cache_load(cache_dir, "descriptions", video_path, cache_cfg)
 
-                descs = [af.frame.description for af in aligned]
-                cache_save(cache_dir, "descriptions", video_path, desc_cache_cfg, descs)
-            except Exception as e:
-                warn.add(f"VLM initialization failed: {e}")
-                log(f"VLM failed: {e}")
+    if cached is not None:
+        for af, desc in zip(aligned, cached):
+            af.frame.description = desc
+        log("Loaded VLM descriptions from cache")
+        return
 
-    # ------------------------------------------------------------------ #
-    # 7. Embeddings  (full profile only)
-    # ------------------------------------------------------------------ #
-    if config.profile == "full" and not config.preflight:
-        from video_analyzer.embeddings.image import build_image_encoder
-        from video_analyzer.embeddings.text import build_text_encoder
+    log(f"Running VLM ({config.vlm.backend})…")
+    try:
+        from tqdm import tqdm
+        vlm = build_vlm(config)
+        batch_size = config.pipeline.batch_size
+        with tqdm(total=len(aligned), desc="VLM descriptions", unit="frame") as bar:
+            for batch_start in range(0, len(aligned), batch_size):
+                batch = aligned[batch_start:batch_start + batch_size]
+                images = [af.frame.decoded_image for af in batch]
+                try:
+                    descriptions = vlm.describe_batch(images)
+                    for af, desc in zip(batch, descriptions):
+                        af.frame.description = desc
+                except Exception as e:
+                    warn.add(f"VLM batch {batch_start}–{batch_start + len(batch)} failed: {e}")
+                    log(f"  VLM batch failed: {e}")
+                bar.update(len(batch))
 
-        emb_cache_cfg = {**config.embeddings.model_dump(), "frame_count": len(aligned)}
-        cached_embs: dict | None = None
-        if not config.no_cache and "embeddings" not in config.redo_stages:
-            cached_embs = cache_load(cache_dir, "embeddings", video_path, emb_cache_cfg)
+        cache_save(cache_dir, "descriptions", video_path, cache_cfg,
+                   [af.frame.description for af in aligned])
+    except Exception as e:
+        warn.add(f"VLM initialization failed: {e}")
+        log(f"VLM failed: {e}")
 
-        # The cache is always saved at the post-phase-1 frame count. Dedup
-        # (phase 2) runs *after* the save below so it applies identically to
-        # fresh and cached runs — previously the cache stored the shortened
-        # list and the reload indexed the full list, raising IndexError.
-        if cached_embs is not None and len(cached_embs.get("image", [])) != len(aligned):
-            log("Embeddings cache size mismatch — recomputing")
-            cached_embs = None
 
-        if cached_embs is not None:
-            for i, af in enumerate(aligned):
-                af.image_embedding = cached_embs["image"][i]
-                af.text_embedding = cached_embs["text"][i]
-            log("Loaded embeddings from cache")
-        else:
-            # Image embeddings
-            try:
-                from tqdm import tqdm
-                log("Computing image embeddings…")
-                img_encoder = build_image_encoder(config)
-                batch_size = config.pipeline.batch_size
-                with tqdm(total=len(aligned), desc="Image embeddings", unit="frame") as bar:
-                    for batch_start in range(0, len(aligned), batch_size):
-                        batch = aligned[batch_start:batch_start + batch_size]
-                        images = [af.frame.decoded_image for af in batch]
-                        embs = img_encoder.encode(images)
-                        for af, emb in zip(batch, embs):
-                            af.image_embedding = emb
-                        bar.update(len(batch))
-            except Exception as e:
-                warn.add(f"Image embedding failed: {e}")
-                log(f"Image embedding failed: {e}")
+# ------------------------------------------------------------------ #
+# Stage: embeddings (full profile) + phase-2 dedup
+# ------------------------------------------------------------------ #
 
-            # Text embeddings
-            try:
-                from tqdm import tqdm
-                log("Computing text embeddings…")
-                txt_encoder = build_text_encoder(config)
-                texts = []
-                for af in aligned:
-                    parts = []
-                    if af.frame.description:
-                        parts.append(af.frame.description)
-                    if af.segments:
-                        parts.append(" ".join(s.text for s in af.segments))
-                    texts.append(" ".join(parts) if parts else "")
+def _compute_embeddings(
+    config: Config,
+    aligned: list[AlignedFrame],
+    video_path: Path,
+    cache_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+) -> list[AlignedFrame]:
+    cache_cfg = {**config.embeddings.model_dump(), "frame_count": len(aligned)}
+    cached: dict | None = None
+    if not config.no_cache and "embeddings" not in config.redo_stages:
+        cached = cache_load(cache_dir, "embeddings", video_path, cache_cfg)
 
-                batch_size = config.pipeline.batch_size
-                with tqdm(total=len(aligned), desc="Text embeddings", unit="frame") as bar:
-                    for batch_start in range(0, len(aligned), batch_size):
-                        batch_texts = texts[batch_start:batch_start + batch_size]
-                        batch_frames = aligned[batch_start:batch_start + batch_size]
-                        embs = txt_encoder.encode(batch_texts)
-                        for af, emb in zip(batch_frames, embs):
-                            af.text_embedding = emb
-                        bar.update(len(batch_frames))
-            except Exception as e:
-                warn.add(f"Text embedding failed: {e}")
-                log(f"Text embedding failed: {e}")
+    # The cache is always saved at the post-phase-1 frame count. Dedup
+    # (phase 2) runs after the save so it applies identically to fresh and
+    # cached runs; a length mismatch means recompute rather than IndexError.
+    if cached is not None and len(cached.get("image", [])) != len(aligned):
+        log("Embeddings cache size mismatch — recomputing")
+        cached = None
 
-            # Save full-length embeddings cache (dedup runs below, on both paths).
-            cache_save(cache_dir, "embeddings", video_path, emb_cache_cfg, {
-                "image": [af.image_embedding for af in aligned],
-                "text": [af.text_embedding for af in aligned],
-            })
-
-        # Phase 2 dedup (embedding similarity) if gated conditions met — applied
-        # to both fresh and cached embeddings so results match either way.
-        if (
-            config.frames.dedup.embedding_similarity
-            and len(aligned) >= config.frames.dedup.embedding_min_frames
-            and any(af.image_embedding is not None for af in aligned)
-        ):
-            import numpy as np
-            from video_analyzer.extraction.deduplicator import _embedding_dedup_precomputed
-
-            valid = [af for af in aligned if af.image_embedding is not None]
-            embs = np.stack([af.image_embedding for af in valid])
-            kept = _embedding_dedup_precomputed(valid, embs, config.frames.dedup.similarity_threshold)
-            kept_set = {id(af) for af in kept}
-            aligned = [af for af in aligned if id(af) in kept_set or af.image_embedding is None]
-            log(f"Embedding dedup: {len(valid)} → {len(kept)} frames")
-
-    # ------------------------------------------------------------------ #
-    # 8. Chapter detection
-    # ------------------------------------------------------------------ #
-    from video_analyzer.alignment.chapters import build_chapters
-
-    if config.chapters.enabled:
-        log("Detecting chapters…")
-        chapters: list[Chapter] = build_chapters(
-            aligned,
-            metadata,
-            breakpoint_threshold=config.chapters.breakpoint_threshold,
-            min_chapter_duration=config.chapters.min_chapter_duration,
-        )
-        log(f"Found {len(chapters)} chapters")
+    if cached is not None:
+        for i, af in enumerate(aligned):
+            af.image_embedding = cached["image"][i]
+            af.text_embedding = cached["text"][i]
+        log("Loaded embeddings from cache")
     else:
-        # Chapters disabled: summarize the whole video as a single section.
+        _encode_images(config, aligned, log, warn)
+        _encode_texts(config, aligned, log, warn)
+        cache_save(cache_dir, "embeddings", video_path, cache_cfg, {
+            "image": [af.image_embedding for af in aligned],
+            "text": [af.text_embedding for af in aligned],
+        })
+
+    return _phase2_dedup(config, aligned, log)
+
+
+def _encode_images(config, aligned, log, warn) -> None:
+    from video_analyzer.embeddings.image import build_image_encoder
+
+    try:
+        from tqdm import tqdm
+        log("Computing image embeddings…")
+        encoder = build_image_encoder(config)
+        batch_size = config.pipeline.batch_size
+        with tqdm(total=len(aligned), desc="Image embeddings", unit="frame") as bar:
+            for start in range(0, len(aligned), batch_size):
+                batch = aligned[start:start + batch_size]
+                embs = encoder.encode([af.frame.decoded_image for af in batch])
+                for af, emb in zip(batch, embs):
+                    af.image_embedding = emb
+                bar.update(len(batch))
+    except Exception as e:
+        warn.add(f"Image embedding failed: {e}")
+        log(f"Image embedding failed: {e}")
+
+
+def _encode_texts(config, aligned, log, warn) -> None:
+    from video_analyzer.embeddings.text import build_text_encoder
+
+    try:
+        from tqdm import tqdm
+        log("Computing text embeddings…")
+        encoder = build_text_encoder(config)
+        texts = []
+        for af in aligned:
+            parts = []
+            if af.frame.description:
+                parts.append(af.frame.description)
+            if af.segments:
+                parts.append(" ".join(s.text for s in af.segments))
+            texts.append(" ".join(parts) if parts else "")
+
+        batch_size = config.pipeline.batch_size
+        with tqdm(total=len(aligned), desc="Text embeddings", unit="frame") as bar:
+            for start in range(0, len(aligned), batch_size):
+                batch_texts = texts[start:start + batch_size]
+                batch_frames = aligned[start:start + batch_size]
+                embs = encoder.encode(batch_texts)
+                for af, emb in zip(batch_frames, embs):
+                    af.text_embedding = emb
+                bar.update(len(batch_frames))
+    except Exception as e:
+        warn.add(f"Text embedding failed: {e}")
+        log(f"Text embedding failed: {e}")
+
+
+def _phase2_dedup(
+    config: Config, aligned: list[AlignedFrame], log: Callable[[str], None],
+) -> list[AlignedFrame]:
+    dedup = config.frames.dedup
+    if not (
+        dedup.embedding_similarity
+        and len(aligned) >= dedup.embedding_min_frames
+        and any(af.image_embedding is not None for af in aligned)
+    ):
+        return aligned
+
+    import numpy as np
+    from video_analyzer.extraction.deduplicator import _embedding_dedup_precomputed
+
+    valid = [af for af in aligned if af.image_embedding is not None]
+    embs = np.stack([af.image_embedding for af in valid])
+    kept = _embedding_dedup_precomputed(valid, embs, dedup.similarity_threshold)
+    kept_set = {id(af) for af in kept}
+    result = [af for af in aligned if id(af) in kept_set or af.image_embedding is None]
+    log(f"Embedding dedup: {len(valid)} → {len(kept)} frames")
+    return result
+
+
+# ------------------------------------------------------------------ #
+# Stage: chapters
+# ------------------------------------------------------------------ #
+
+def _detect_chapters(
+    config: Config,
+    aligned: list[AlignedFrame],
+    metadata: VideoMetadata,
+    log: Callable[[str], None],
+) -> list[Chapter]:
+    if not config.chapters.enabled:
         chapters = [Chapter(
             frames=aligned,
             start_time=aligned[0].frame.timestamp if aligned else 0.0,
             end_time=metadata.duration,
         )] if aligned else []
         log("Chapter detection disabled — treating the video as one chapter")
+        return chapters
 
-    # ------------------------------------------------------------------ #
-    # 9. Preflight report (no LLM calls)
-    # ------------------------------------------------------------------ #
-    if config.preflight:
-        _print_preflight(
-            aligned, chapters, config, metadata,
-            transcript_provider_used=transcript_provider_used,
-            transcript_provider_failures=transcript_provider_failures,
-            use_vision=use_vision,
-        )
-        return output_dir
+    from video_analyzer.alignment.chapters import build_chapters
+    log("Detecting chapters…")
+    chapters = build_chapters(
+        aligned,
+        metadata,
+        breakpoint_threshold=config.chapters.breakpoint_threshold,
+        min_chapter_duration=config.chapters.min_chapter_duration,
+    )
+    log(f"Found {len(chapters)} chapters")
+    return chapters
 
-    # ------------------------------------------------------------------ #
-    # 10. Store (LanceDB)
-    # ------------------------------------------------------------------ #
-    if config.profile == "full" and config.storage.enabled:
-        try:
-            from video_analyzer.store.lancedb_store import LanceDBStore
-            store_path = output_dir / "store"
-            log("Upserting frames to LanceDB store…")
-            store = LanceDBStore(store_path)
-            video_id = metadata.video_id or sanitize_title(metadata.title)
-            store.upsert(aligned, video_id, metadata.title)
-            log(f"Store: {store_path}")
-        except Exception as e:
-            warn.add(f"LanceDB store failed: {e}")
-            log(f"Store failed (non-fatal): {e}")
 
-    # ------------------------------------------------------------------ #
-    # 11. Map-reduce summarization
-    # ------------------------------------------------------------------ #
+# ------------------------------------------------------------------ #
+# Stage: store
+# ------------------------------------------------------------------ #
+
+def _upsert_store(
+    config: Config,
+    aligned: list[AlignedFrame],
+    metadata: VideoMetadata,
+    output_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+) -> None:
+    if not (config.profile == "full" and config.storage.enabled):
+        return
+    try:
+        from video_analyzer.store.lancedb_store import LanceDBStore
+        store_path = output_dir / "store"
+        log("Upserting frames to LanceDB store…")
+        store = LanceDBStore(store_path)
+        video_id = metadata.video_id or sanitize_title(metadata.title)
+        store.upsert(aligned, video_id, metadata.title)
+        log(f"Store: {store_path}")
+    except Exception as e:
+        warn.add(f"LanceDB store failed: {e}")
+        log(f"Store failed (non-fatal): {e}")
+
+
+# ------------------------------------------------------------------ #
+# Stage: summarization + output
+# ------------------------------------------------------------------ #
+
+def _summarize(
+    config: Config,
+    chapters: list[Chapter],
+    metadata: VideoMetadata,
+    llm,
+    use_vision: bool,
+    cache_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+):
     from video_analyzer.summarizer.map_reduce import map_reduce
 
     mode_label = "vision" if use_vision else "text"
-    log(f"Summarizing ({_llm_probe.__class__.__name__}, {mode_label} mode)…")
-    chapter_summaries, final_summary = map_reduce(
+    log(f"Summarizing ({type(llm).__name__}, {mode_label} mode)…")
+    return map_reduce(
         chapters=chapters,
-        llm=_llm_probe,
+        llm=llm,
         metadata=metadata,
         goal=config.goal,
         chunk_size=config.summarizer.chunk_size,
@@ -378,9 +484,17 @@ def run(
         warnings=warn.warnings,
     )
 
-    # ------------------------------------------------------------------ #
-    # 11. Output
-    # ------------------------------------------------------------------ #
+
+def _write_output(
+    config: Config,
+    chapters: list[Chapter],
+    chapter_summaries,
+    final_summary: str,
+    metadata: VideoMetadata,
+    output_dir: Path,
+    log: Callable[[str], None],
+    warn: PipelineWarnings,
+) -> None:
     from video_analyzer.output.base import build_writer
 
     log(f"Writing {config.output.format} output…")
@@ -394,7 +508,6 @@ def run(
         warnings=warn.warnings,
     )
     log(f"Done! Output: {out_file}")
-    return output_dir
 
 
 # ------------------------------------------------------------------ #
