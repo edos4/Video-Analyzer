@@ -4,6 +4,7 @@ AI-powered video analysis pipeline. Give it a YouTube link or a local file — g
 
 ```
 video-analyzer run https://youtube.com/watch?v=dQw4w9WgXcQ
+.venv/bin/video-analyzer run https://www.youtube.com/watch?v=qsJ6Eymf_5Q
 ```
 
 ---
@@ -52,6 +53,7 @@ pip install video-analyzer
 | Summarizer | What you need |
 |---|---|
 | **Claude Code** *(recommended)* | `claude` CLI already installed — nothing else |
+| **Command Code** | `commandcode` CLI already installed and logged in — nothing else |
 | Anthropic API | `ANTHROPIC_API_KEY` environment variable |
 | OpenAI API | `OPENAI_API_KEY` environment variable |
 | Ollama | `ollama serve` running locally |
@@ -185,6 +187,18 @@ video-analyzer run https://youtube.com/watch?v=...
 video-analyzer run /path/to/video.mp4
 ```
 
+### Already-downloaded files
+
+Point `run` at any local video file instead of a URL. `~` is expanded, and if the
+file has a yt-dlp `.info.json` sidecar next to it (as files in `./output/.dl_cache`
+do), its real title, duration, uploader, chapters, and source URL are reused — so
+YouTube captions are fetched instead of falling back to Whisper.
+
+```bash
+video-analyzer run ~/Videos/talk.mp4
+video-analyzer run ./output/.dl_cache/My_Talk.mp4
+```
+
 ### Common options
 
 ```bash
@@ -260,7 +274,7 @@ transcript:
   whisper_model: base      # tiny, base, small, medium, large-v3
 
 summarizer:
-  backend: anthropic       # anthropic | openai_compat | claude_code
+  backend: anthropic       # anthropic | openai_compat | claude_code | command_code
   model: claude-sonnet-4-6
   vision_mode: auto        # auto | text | vision
   chunk_size: 10           # frames per map-reduce chunk
@@ -307,11 +321,11 @@ storage:                   # full profile only
 - `full` — adds embeddings and a LanceDB store for semantic search.
 
 **`vision_mode`** controls how frames reach the summarizer:
-- `auto` — if the LLM supports vision (Anthropic, Claude Code), send frames directly and skip the VLM stage. Otherwise use VLM text descriptions.
+- `auto` — if the LLM supports vision (Anthropic, Claude Code, Command Code), send frames directly and skip the VLM stage. Otherwise use VLM text descriptions.
 - `text` — always use VLM text descriptions, never send images to the summarizer.
 - `vision` — always send frames directly to the summarizer, skip VLM entirely.
 
-> **`auto` is the recommended setting.** With `claude_code` or `anthropic` as your summarizer, `auto` detects that the LLM supports vision and sends key frames directly — no Ollama, no separate VLM step needed. This means the `simple` profile with a vision-capable summarizer gets the same frame-level visual understanding as `standard`, with none of the extra setup.
+> **`auto` is the recommended setting.** With `claude_code`, `command_code`, or `anthropic` as your summarizer, `auto` detects that the LLM supports vision and sends key frames directly — no Ollama, no separate VLM step needed. This means the `simple` profile with a vision-capable summarizer gets the same frame-level visual understanding as `standard`, with none of the extra setup.
 
 **`transcript.providers`** — tried in order, first success wins. `youtube_captions` is instant for YouTube; `whisper` transcribes locally from audio and works on any file.
 
@@ -397,6 +411,34 @@ summarizer:
 ```
 
 This is the recommended starting point if you already have Claude Code installed.
+
+### Command Code backend (no API key needed)
+
+```bash
+pip install video-analyzer
+video-analyzer setup    # choose: simple → command_code
+```
+
+Uses your existing Command Code session for summarization — no `ANTHROPIC_API_KEY` needed. Auth is handled by `commandcode login` (or a `COMMAND_CODE_API_KEY` env var in CI).
+
+The backend shells out to the `commandcode` CLI in headless mode:
+
+```bash
+commandcode -p --yolo --no-session --skip-onboarding
+```
+
+Prompts are piped over stdin, so long transcripts never hit the argv length limit. Command Code headless has no `--input-file` flag, so **vision works differently from the Claude Code backend**: key frames are written to a temp directory and the agent is told to read them with its own `read_file` tool. That tool use is why `--yolo` is required — headless runs otherwise block file access.
+
+Generated config:
+
+```yaml
+profile: simple
+summarizer:
+  backend: command_code
+  vision_mode: auto    # Command Code reads frames via its file tool → VLM skipped
+```
+
+`model` defaults to Command Code's own default model. To pin a specific one, set `summarizer.model` to any `commandcode --list-models` id (the Anthropic default string is ignored and the CLI default is used instead). Set `COMMAND_CODE_BIN` to override the binary path if it isn't on `PATH`.
 
 ### Fully local pipeline
 
@@ -484,7 +526,7 @@ video_analyzer/
 ├── alignment/              ← Transcript→frame alignment, chapter detection
 ├── vlm/                    ← Visual frame description (VLM backends)
 ├── embeddings/             ← Image (SigLIP2/CLIP) + text (BGE-M3) encoders
-├── summarizer/             ← Map-reduce summarization (Anthropic/OpenAI/Claude Code)
+├── summarizer/             ← Map-reduce summarization (Anthropic/OpenAI/Claude Code/Command Code)
 ├── store/                  ← LanceDB vector store + retrieval
 └── output/                 ← Markdown, HTML, JSON writers
 ```
