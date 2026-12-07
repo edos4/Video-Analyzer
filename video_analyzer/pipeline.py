@@ -19,6 +19,7 @@ from video_analyzer.utils import (
     cache_save,
     get_processing_resolution,
     is_youtube_url,
+    normalize_youtube_url,
     resize_jpeg,
     sanitize_title,
 )
@@ -119,10 +120,10 @@ def run(
     if not transcript:
         providers = build_providers(config)
         if is_youtube_url(source):
-            url = source
+            url = normalize_youtube_url(source)
         elif metadata.source_url and is_youtube_url(metadata.source_url):
             # Local file with a yt-dlp sidecar — reuse YouTube captions.
-            url = metadata.source_url
+            url = normalize_youtube_url(metadata.source_url)
         else:
             url = None
         for provider in providers:
@@ -419,7 +420,10 @@ def _print_preflight(
         for af in aligned
     )
 
-    total_chunks = sum(max(1, len(ch.frames) // config.summarizer.chunk_size) for ch in chapters)
+    total_chunks = sum(
+        (len(ch.frames) + config.summarizer.chunk_size - 1) // config.summarizer.chunk_size
+        for ch in chapters
+    )
     n = len(aligned)
     tokens_per_frame = (total_transcript_tokens + total_desc_tokens) / max(n, 1)
     est_map_in = int(tokens_per_frame * config.summarizer.chunk_size * total_chunks)

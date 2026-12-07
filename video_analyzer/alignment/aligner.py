@@ -1,4 +1,4 @@
-"""Align transcript segments to key frames via time-overlap."""
+"""Align transcript segments to key frames."""
 
 from __future__ import annotations
 
@@ -11,12 +11,17 @@ def align(
     frames: list[KeyFrame],
     segments: list[TranscriptSegment],
 ) -> list[AlignedFrame]:
-    """Assign transcript segments to frames.
+    """Assign each transcript segment to exactly one frame.
 
-    A segment is assigned to every frame whose timestamp falls within
-    [segment.start, segment.end]. Segments that fall in gaps between frames
-    are assigned to the nearest frame. Every segment is guaranteed to appear
-    on at least one frame.
+    A segment belongs to the frame that is on screen when the segment starts —
+    i.e. the most recent keyframe at or before `segment.start`. This keeps each
+    segment in one place instead of repeating it across every frame that happens
+    to fall inside its time span (which duplicated text in prompts and inflated
+    token counts).
+
+    Segments starting before the first frame attach to the first frame; segments
+    after the last frame attach to the last frame. Every segment still appears
+    on exactly one frame.
     """
     if not frames:
         return []
@@ -25,18 +30,19 @@ def align(
     timestamps = [f.timestamp for f in frames]
 
     for seg in segments:
-        # Binary search for frames within [seg.start, seg.end]
-        lo = bisect.bisect_left(timestamps, seg.start)
-        hi = bisect.bisect_right(timestamps, seg.end)
-
-        if lo < hi:
-            for i in range(lo, hi):
-                aligned[i].segments.append(seg)
-        else:
-            # Gap: assign to nearest frame
-            aligned[_nearest_index(timestamps, (seg.start + seg.end) / 2)].segments.append(seg)
+        aligned[_frame_at(timestamps, seg.start)].segments.append(seg)
 
     return aligned
+
+
+def _frame_at(timestamps: list[float], t: float) -> int:
+    """Index of the frame showing at time `t` (last timestamp <= t, clamped)."""
+    i = bisect.bisect_right(timestamps, t) - 1
+    if i < 0:
+        return 0
+    if i >= len(timestamps):
+        return len(timestamps) - 1
+    return i
 
 
 def _nearest_index(timestamps: list[float], target: float) -> int:
