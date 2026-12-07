@@ -219,6 +219,14 @@ def run(
         if not config.no_cache and "embeddings" not in config.redo_stages:
             cached_embs = cache_load(cache_dir, "embeddings", video_path, emb_cache_cfg)
 
+        # The cache is always saved at the post-phase-1 frame count. Dedup
+        # (phase 2) runs *after* the save below so it applies identically to
+        # fresh and cached runs — previously the cache stored the shortened
+        # list and the reload indexed the full list, raising IndexError.
+        if cached_embs is not None and len(cached_embs.get("image", [])) != len(aligned):
+            log("Embeddings cache size mismatch — recomputing")
+            cached_embs = None
+
         if cached_embs is not None:
             for i, af in enumerate(aligned):
                 af.image_embedding = cached_embs["image"][i]
@@ -270,28 +278,28 @@ def run(
                 warn.add(f"Text embedding failed: {e}")
                 log(f"Text embedding failed: {e}")
 
-            # Phase 2 dedup (embedding similarity) if gated conditions met
-            if (
-                config.frames.dedup.embedding_similarity
-                and len(aligned) >= config.frames.dedup.embedding_min_frames
-                and any(af.image_embedding is not None for af in aligned)
-            ):
-                import numpy as np
-                from video_analyzer.extraction.deduplicator import _embedding_dedup_precomputed
-
-                valid = [af for af in aligned if af.image_embedding is not None]
-                embs = np.stack([af.image_embedding for af in valid])
-                kept = _embedding_dedup_precomputed(valid, embs, config.frames.dedup.similarity_threshold)
-                kept_set = {id(af) for af in kept}
-                aligned = [af for af in aligned if id(af) in kept_set or af.image_embedding is None]
-                log(f"Embedding dedup: {len(valid)} → {len(kept)} frames")
-
-            # Save embeddings cache
-            import numpy as np
+            # Save full-length embeddings cache (dedup runs below, on both paths).
             cache_save(cache_dir, "embeddings", video_path, emb_cache_cfg, {
                 "image": [af.image_embedding for af in aligned],
                 "text": [af.text_embedding for af in aligned],
             })
+
+        # Phase 2 dedup (embedding similarity) if gated conditions met — applied
+        # to both fresh and cached embeddings so results match either way.
+        if (
+            config.frames.dedup.embedding_similarity
+            and len(aligned) >= config.frames.dedup.embedding_min_frames
+            and any(af.image_embedding is not None for af in aligned)
+        ):
+            import numpy as np
+            from video_analyzer.extraction.deduplicator import _embedding_dedup_precomputed
+
+            valid = [af for af in aligned if af.image_embedding is not None]
+            embs = np.stack([af.image_embedding for af in valid])
+            kept = _embedding_dedup_precomputed(valid, embs, config.frames.dedup.similarity_threshold)
+            kept_set = {id(af) for af in kept}
+            aligned = [af for af in aligned if id(af) in kept_set or af.image_embedding is None]
+            log(f"Embedding dedup: {len(valid)} → {len(kept)} frames")
 
     # ------------------------------------------------------------------ #
     # 8. Chapter detection
