@@ -50,7 +50,7 @@ def run(
         video_path, metadata = download_youtube(source, cache_dir_tmp)
     else:
         from video_analyzer.ingestion.loader import load_video, metadata_from_local
-        video_path = Path(source)
+        video_path = Path(source).expanduser()
         with load_video(video_path) as cap:
             metadata = metadata_from_local(video_path, cap)
 
@@ -118,7 +118,13 @@ def run(
 
     if not transcript:
         providers = build_providers(config)
-        url = source if is_youtube_url(source) else None
+        if is_youtube_url(source):
+            url = source
+        elif metadata.source_url and is_youtube_url(metadata.source_url):
+            # Local file with a yt-dlp sidecar — reuse YouTube captions.
+            url = metadata.source_url
+        else:
+            url = None
         for provider in providers:
             name = type(provider).__name__
             try:

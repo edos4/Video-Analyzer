@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,8 +63,33 @@ def load_video(path: Path) -> VideoCapture:
     return VideoCapture.open(path)
 
 
+def find_info_json(path: Path) -> Path | None:
+    """Return the yt-dlp `.info.json` sidecar next to a video, if present."""
+    candidate = path.with_suffix(".info.json")
+    return candidate if candidate.exists() else None
+
+
 def metadata_from_local(path: Path, cap: VideoCapture) -> VideoMetadata:
-    """Build VideoMetadata from a local video file (no yt-dlp metadata)."""
+    """Build VideoMetadata from a local video file.
+
+    If the file was downloaded with yt-dlp (e.g. an already-downloaded video in
+    the tool's `.dl_cache`), a sibling `<stem>.info.json` is reused so the real
+    title, duration, uploader, chapters, and source URL are preserved — which
+    lets the YouTube captions provider run instead of falling back to Whisper.
+    """
+    info_path = find_info_json(path)
+    if info_path is not None:
+        with open(info_path, encoding="utf-8") as f:
+            info = json.load(f)
+        return VideoMetadata(
+            title=info.get("title") or path.stem,
+            duration=float(info.get("duration") or cap.duration),
+            uploader=info.get("uploader"),
+            upload_date=info.get("upload_date"),
+            source_url=info.get("webpage_url") or info.get("original_url"),
+            native_chapters=info.get("chapters") or [],
+        )
+
     import hashlib
     stat = path.stat()
     fingerprint = hashlib.sha256(f"{stat.st_size}_{stat.st_mtime_ns}".encode()).hexdigest()[:8]
